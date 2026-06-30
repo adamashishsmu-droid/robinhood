@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__robinhood__place_equity_order",
+      "mcp__robinhood__cancel_equity_order",
+      "mcp__robinhood__review_equity_order",
+      "mcp__robinhood__place_option_order",
+      "mcp__robinhood__cancel_option_order"
+    ]
+  }
+}
