@@ -1,0 +1,4 @@
+shin>=0.2
+nba_api>=1.10
+sports-betting>=0.15
+pytest
