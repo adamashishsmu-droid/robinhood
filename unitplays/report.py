@@ -48,8 +48,8 @@ def render(plays: list[Play], day: date, errors: list[str], record: dict | None 
             )
         lines.append("")
     lines += [
-        "<sub>1u = 1% of bankroll, sized at ¼ Kelly, capped at 3u. Fair % = Shin de-vigged sharp price"
-        " (soccer: blended with the sports-betting model). Lines move — only bet if the price is still at"
+        "<sub>1u = 1% of bankroll, sized at ¼ Kelly, capped at 3u. Fair % = Shin de-vigged sharp price."
+        " Model notes come from nba_api / sports-betting and can only confirm, halve or veto a play. Lines move — only bet if the price is still at"
         " least as good as listed. Not financial advice; bet only what you can afford to lose.</sub>",
     ]
     if errors:

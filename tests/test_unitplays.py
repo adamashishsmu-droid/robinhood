@@ -75,14 +75,28 @@ def test_render_no_plays():
     assert "No plays today" in md and "x failed" in md
 
 
-def test_soccer_model_on_bundled_sample():
+def test_soccer_model_only_filters_scan_plays():
     pytest.importorskip("sportsbet")
     from sportsbet.dataloaders import DataLoader
     from sportsbet.sources import SampleSoccerOdds, SampleSoccerStats
 
     from unitplays import soccer_model
+    from unitplays.models import Play
 
-    dl = DataLoader(param_grid={"league": ["England", "Spain"]}, stats=SampleSoccerStats(), odds=SampleSoccerOdds())
-    X, Y, O = dl.extract_train_data(odds_type="market_maximum")
-    plays = soccer_model.train_and_score(X.iloc[:-60], Y.iloc[:-60], O.iloc[:-60], X.iloc[-60:], O.iloc[-60:])
-    assert all(p.ev >= 0.04 and 0 < p.units <= 3 for p in plays)
+    dl = DataLoader(param_grid={"league": ["England"]}, stats=SampleSoccerStats(), odds=SampleSoccerOdds())
+    X, Y, O = dl.extract_train_data(odds_type="market_average")
+    probs = soccer_model.predict(X.iloc[:-20], Y.iloc[:-20], O.iloc[:-20], X.iloc[-20:])
+    (home, away), fx = next(iter(probs.items()))
+    assert sum(fx.values()) == pytest.approx(1.0)
+
+    def play(sel, odds):
+        return Play("soccer_epl", "e", NOW, home, away, "h2h", sel, None, "Fanduel", odds, 0.5, 0.03, 1.0, "shin-vs-sharp")
+
+    cheap = play(home, 1.01)          # breakeven 99%: model can't agree -> dropped
+    rich = play(home, 50.0)           # breakeven 2%: model agrees
+    other = Play("basketball_nba", "n", NOW, "A", "B", "h2h", "A", None, "Fanduel", 2.0, 0.5, 0.03, 1.0, "x")
+    kept = soccer_model.apply([cheap, rich, other], probs)
+    assert cheap not in kept and rich in kept and other in kept
+    assert "agrees" in rich.notes[-1]
+    # Odds API spellings still match football-data names.
+    assert soccer_model._find({("Nott'm Forest", "Man City"): fx}, "Nottingham Forest", "Manchester City") is fx

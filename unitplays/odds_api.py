@@ -28,7 +28,7 @@ def fetch_odds(sport: str) -> list[dict]:
     return _get(
         f"/sports/{sport}/odds",
         bookmakers=",".join(books),
-        markets=",".join(config.MARKETS),
+        markets=",".join(config.SOCCER_MARKETS if sport.startswith("soccer_") else config.MARKETS),
         oddsFormat="decimal",
         dateFormat="iso",
     )

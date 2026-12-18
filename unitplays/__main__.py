@@ -47,17 +47,17 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"nba_api ratings unavailable ({exc}); NBA plays are market-only")
 
-    if config.SOCCER_ENABLED:
+    if config.SOCCER_ENABLED and any(p.sport.startswith("soccer_") for p in plays):
         try:
-            found = soccer_model.find_plays()
-            print(f"soccer model: {len(found)} candidate plays")
-            plays += found
+            plays = soccer_model.apply(plays, soccer_model.fetch_model_probs())
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            errors.append(f"soccer model failed ({exc})")
+            errors.append(f"sports-betting soccer model unavailable ({exc}); soccer plays are market-only")
 
     card = pick_card(plays)
     today = report.now_et().date()
+    # A re-run on the same day rebuilds today's card instead of stacking onto it.
+    rows = [r for r in rows if not (r["date"] == today.isoformat() and r["status"] == "pending")]
     rows = report.append_plays(rows, card, today)
     report.write_log(log_path, rows)
     md = report.render(card, today, errors, report.record(rows))

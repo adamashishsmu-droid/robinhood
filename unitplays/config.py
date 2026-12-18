@@ -14,9 +14,11 @@ def _float(name: str, default: float) -> float:
 # The Odds API sport keys to scan. Each sport costs ~3 credits per run (3 markets x 1 bookmaker group).
 SPORTS = _list(
     "UP_SPORTS",
-    "basketball_nba,americanfootball_nfl,icehockey_nhl,basketball_ncaab,americanfootball_ncaaf",
+    "basketball_nba,americanfootball_nfl,icehockey_nhl,basketball_ncaab,soccer_epl",
 )
 MARKETS = _list("UP_MARKETS", "h2h,spreads,totals")
+# Soccer sports only pull the 1X2 market (1 credit each) — that's what the soccer model can confirm.
+SOCCER_MARKETS = _list("UP_SOCCER_MARKETS", "h2h")
 
 # The sharp book whose de-vigged line is treated as the "true" price.
 SHARP_BOOK = os.environ.get("UP_SHARP_BOOK", "pinnacle")
@@ -44,10 +46,9 @@ MIN_UNITS = _float("UP_MIN_UNITS", 0.25)
 NBA_HOME_EDGE = _float("UP_NBA_HOME_EDGE", 2.0)
 NBA_MARGIN_SD = _float("UP_NBA_MARGIN_SD", 13.0)
 
-# Soccer model (sports-betting): leagues to train on and bet. Set UP_SOCCER=0 to skip.
+# Soccer model (sports-betting): confirms soccer plays from the scan. Set UP_SOCCER=0 to skip.
+# Leagues use football-data.co.uk names; keep them in step with the soccer_* keys in SPORTS.
 SOCCER_ENABLED = os.environ.get("UP_SOCCER", "1") != "0"
-SOCCER_LEAGUES = _list("UP_SOCCER_LEAGUES", "England,Spain,Italy,Germany,France")
-SOCCER_MODEL_WEIGHT = _float("UP_SOCCER_MODEL_WEIGHT", 0.5)  # blend with de-vigged market price
-SOCCER_MIN_EV = _float("UP_SOCCER_MIN_EV", 0.04)
+SOCCER_LEAGUES = _list("UP_SOCCER_LEAGUES", "England")
 
 PICKS_DIR = os.environ.get("UP_PICKS_DIR", "picks")
