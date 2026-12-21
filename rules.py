@@ -1,0 +1,174 @@
+"""Lane 1 (day-trade scalp) checks, copied from LEDGER.md "Checks per lane".
+
+MUST checks: any fail = no ticket.
+GRADE checks: start at 10, each fail costs 1 point. Market against the trade costs 1.
+Need >= 8/10 (>= 9/10 after 1:00 CT).
+"""
+import math
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+import indicators as ind
+
+
+@dataclass
+class Result:
+    ticker: str
+    side: str
+    price: float
+    score: int = 0
+    musts: list = field(default_factory=list)   # (name, passed, detail)
+    grades: list = field(default_factory=list)  # (name, passed, detail)
+    warnings: list = field(default_factory=list)
+    ticket: dict | None = None
+    stats: dict = field(default_factory=dict)
+
+    @property
+    def musts_pass(self):
+        return all(p for _, p, _ in self.musts)
+
+
+def completed(bars: pd.DataFrame, now, minutes=5) -> pd.DataFrame:
+    """Drop the bar that is still forming."""
+    return bars[bars.index + pd.Timedelta(minutes=minutes) <= now]
+
+
+def market_state(bars_by_ticker, now, cfg):
+    """'risk_on' if SPY and QQQ are both above VWAP and their 9 EMA, 'risk_off' if both below."""
+    states = {}
+    for t in cfg["market"]["index_etfs"]:
+        b = bars_by_ticker.get(t)
+        if b is None or b.empty:
+            return "unknown", states
+        done = completed(b, now)
+        price = b["close"].iloc[-1]
+        vwap = ind.session_vwap(b).iloc[-1]
+        e9 = ind.ema(done["close"], 9).iloc[-1]
+        states[t] = dict(price=price, vwap=vwap, ema9=e9)
+    above = [s["price"] > s["vwap"] and s["price"] > s["ema9"] for s in states.values()]
+    below = [s["price"] < s["vwap"] and s["price"] < s["ema9"] for s in states.values()]
+    if all(above):
+        return "risk_on", states
+    if all(below):
+        return "risk_off", states
+    return "mixed", states
+
+
+def chart_checks(ticker, side, bars, now, cfg):
+    """Everything that needs only bars (no quote). Returns a Result."""
+    s = cfg["scalp"]
+    done = completed(bars, now)
+    today = bars[bars.index.date == bars.index[-1].date()]  # latest session
+    price = float(bars["close"].iloc[-1])
+    r = Result(ticker, side, price)
+    if len(done) < 60 or today.empty:
+        r.musts.append(("data", False, "not enough bars"))
+        return r
+
+    vwap = float(ind.session_vwap(bars).iloc[-1])
+    e9 = float(ind.ema(done["close"], 9).iloc[-1])
+    e20 = float(ind.ema(done["close"], 20).iloc[-1])
+    adx = float(ind.adx(done, 14).iloc[-1])
+    rsi = float(ind.rsi(done["close"], 14).iloc[-1])
+    hist = ind.macd(done["close"])["hist"].iloc[-3:].tolist()
+    atr = float(ind.atr(done, 14).iloc[-1])
+    last = done.iloc[-1]
+    bar_vol = float(last["volume"])
+    bar_dollars = bar_vol * float(last["close"])
+    avg_vol = float(done["volume"].iloc[-21:-1].mean())
+    relvol = bar_vol / avg_vol if avg_vol else 0.0
+    r.stats = dict(vwap=vwap, ema9=e9, ema20=e20, adx=adx, rsi=rsi, macd_hist=hist,
+                   atr=atr, bar_vol=bar_vol, bar_dollars=bar_dollars, relvol=relvol)
+
+    # MUSTs
+    pct_above = (price / vwap - 1) * 100
+    r.musts.append(("VWAP", price > vwap and pct_above <= s["max_pct_above_vwap"],
+                    f"{price:.2f} vs VWAP {vwap:.2f} ({pct_above:+.2f}%)"))
+    r.musts.append(("EMA", e9 > e20 and price > e9 and price > e20,
+                    f"9 EMA {e9:.2f} / 20 EMA {e20:.2f}"))
+    r.musts.append(("ADX", adx >= s["min_adx"], f"ADX {adx:.1f} (need {s['min_adx']})"))
+    vol_ok = bar_vol >= s["min_bar_shares"] or bar_dollars >= s["min_bar_dollars"]
+    r.musts.append(("Volume", vol_ok, f"last 5-min bar {bar_vol:,.0f} sh / ${bar_dollars/1e6:.1f}M"))
+
+    # GRADEs
+    r.grades.append(("RSI", s["rsi_low"] <= rsi <= s["rsi_high"], f"RSI {rsi:.1f}"))
+    r.grades.append(("RelVol", relvol >= s["min_relvol"], f"{relvol:.2f}x vs last 20 bars"))
+    macd_ok = all(h > 0 for h in hist) and hist[2] >= hist[1] >= hist[0]
+    r.grades.append(("MACD", macd_ok, "hist " + " -> ".join(f"{h:.3f}" for h in hist)))
+
+    # Stop/target structure (needs ATR + recent lows; entry price filled in later)
+    recent_low = float(done["low"].iloc[-6:].min())
+    prior_low = float(done["low"].iloc[-12:-6].min())
+    r.stats.update(recent_low=recent_low, prior_low=prior_low)
+    return r
+
+
+def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0):
+    """Spread MUST, stop/target grade, market penalty, score and the ticket."""
+    s = cfg["scalp"]
+    if bid and ask and ask > bid:
+        spread = ask - bid
+        spread_pct = spread / ask * 100
+        ok = spread_pct <= s["max_spread_pct"] or spread <= 0.0101
+        r.musts.append(("Spread", ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"))
+    else:
+        ask = r.price
+        r.warnings.append("No live bid/ask from Yahoo: check the spread on Fidelity "
+                          f"(must be <= {s['max_spread_pct']}% or 1c) before buying.")
+    if not r.musts_pass:
+        return r
+
+    st = r.stats
+    entry = round(ask + s["entry_cushion"], 2)
+    swing_stop = st["recent_low"] - 0.01
+    atr_stop = entry - st["atr"]
+    stop = math.floor(min(swing_stop, atr_stop) * 100) / 100
+    target = round(entry * (1 + s["target_pct"] / 100), 2)
+    risk_ps = entry - stop
+    risk_cap = s["max_risk"] * risk_scale
+    shares = int(min(risk_cap // risk_ps, s["max_position"] // entry)) if risk_ps > 0 else 0
+
+    higher_low = st["recent_low"] > st["prior_low"]
+    tgt_atr = (target - entry) / st["atr"] if st["atr"] else 99
+    r.grades.append(("Stop/Target", higher_low and tgt_atr <= s["max_target_atr"],
+                     f"higher low {'yes' if higher_low else 'no'}, stop {risk_ps/st['atr']:.1f} ATR, "
+                     f"target {tgt_atr:.1f} ATR"))
+
+    score = 10 - sum(1 for _, p, _ in r.grades if not p)
+    against = (r.side == "bull" and mkt == "risk_off") or (r.side == "inverse" and mkt == "risk_on")
+    if against:
+        score -= 1
+        r.warnings.append(f"Market is {mkt}: -1 point")
+    r.score = score
+
+    if shares < 1:
+        r.warnings.append("Stop too wide for the risk cap: no shares")
+        return r
+    r.ticket = dict(entry=entry, ask=ask, stop=stop, target=target, shares=shares,
+                    risk=round(shares * (entry - stop), 2),
+                    reward=round(shares * (target - entry), 2),
+                    cost=round(shares * entry, 2))
+    return r
+
+
+def needed_score(now, cfg):
+    h, m = map(int, cfg["scalp"]["stricter_after"].split(":"))
+    return 9 if (now.hour, now.minute) >= (h, m) else cfg["scalp"]["min_score"]
+
+
+def format_ticket(r: Result, flat_by: str, max_risk: float) -> str:
+    t = r.ticket
+    mark = lambda p: "OK" if p else "X"
+    lines = [
+        f"BUY {t['shares']} {r.ticker} @ limit {t['entry']:.2f} (ask {t['ask']:.2f} + cushion), Trade type MARGIN",
+        f"OCO within 60 s: target {t['target']:.2f} / stop {t['stop']:.2f} (plain stop, NOT stop-limit)",
+        f"Risk ${t['risk']:.2f} | Reward ${t['reward']:.2f} | Cost ${t['cost']:,.2f}",
+        f"Different fill? Keep stop {t['stop']:.2f}, target = fill x 1.012, shares <= ${max_risk:.0f} / (fill - stop).",
+        f"Flat by {flat_by} CT.",
+        "",
+        "MUST: " + " | ".join(f"{mark(p)} {n} {d}" for n, p, d in r.musts),
+        "GRADE: " + " | ".join(f"{mark(p)} {n} {d}" for n, p, d in r.grades),
+    ]
+    lines += [f"! {w}" for w in r.warnings]
+    return "\n".join(lines)

@@ -1,0 +1,60 @@
+# Scalp scanner settings. Every rule number lives here; edit and restart to change a rule.
+
+[alerts]
+# Phone alerts via ntfy (free). Install the "ntfy" app, subscribe to this topic name.
+# Make it long and random: anyone who knows the name can read your alerts.
+ntfy_topic = "CHANGE-ME-to-something-random-8h3k2q"
+ntfy_server = "https://ntfy.sh"
+flatten_reminder = true          # push a reminder 5 min before the flat time
+repeat_minutes = 30              # don't re-alert the same ticker within this window
+
+[schedule]
+open = "08:30"                   # Central time
+close = "15:00"
+no_entries_first_minutes = 15    # no tickets before 8:45
+flat_minutes_before_close = 35   # 15:00 - 35 min = flat by 2:25
+last_entry_minutes_before_close = 50   # no new tickets after 2:10
+scan_every_minutes = 5
+closed_days = ["2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26",
+               "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"]
+[schedule.early_close]           # date = close time CT
+"2026-12-24" = "12:00"
+"2027-11-26" = "12:00"
+
+# Economic releases: no new ticket in the 15 min before. Format "YYYY-MM-DD HH:MM" (CT).
+[calendar]
+events = ["2026-12-23 07:30"]
+quiet_minutes_before = 15
+
+[market]
+index_etfs = ["SPY", "QQQ"]
+vix_spike_pct = 8.0              # VIX up more than this on the day = half risk
+
+[tickers]
+bull = ["TQQQ", "SOXL", "SPXL", "TNA", "NVDL", "TSLL", "GGLL", "MSTU"]   # MUU left out: held in the earnings lane
+inverse = ["SQQQ", "SOXS", "SPXS", "TZA", "MSTZ", "ERY", "TSLQ", "TECS"]
+
+[scalp]
+max_risk = 50.0                  # dollars per trade
+max_position = 4000.0            # dollars per trade
+target_pct = 1.2
+entry_cushion = 0.05             # marketable limit = ask + this
+max_pct_above_vwap = 5.0
+min_adx = 20.0
+max_spread_pct = 0.05            # or 1 cent
+min_bar_shares = 100000
+min_bar_dollars = 3000000
+rsi_low = 50
+rsi_high = 72
+min_relvol = 1.2
+max_target_atr = 3.0
+min_score = 8
+stricter_after = "13:00"         # after this, need 9/10
+
+[claude]
+# Optional: when a ticket fires, ask Claude Code (on your subscription, no API bill)
+# to check news/catalysts and reply TAKE or SKIP. Needs the `claude` CLI installed
+# and logged in on this computer. Uses your plan's usage allowance.
+enabled = false
+command = ["claude", "-p"]
+timeout_seconds = 120

@@ -1,0 +1,67 @@
+"""Free market data from Yahoo Finance (via yfinance). No account or API key needed.
+
+Yahoo's data is unofficial: it can lag a few seconds, occasionally miss a bar, or
+rate-limit heavy use. Quotes (bid/ask) are only fetched for tickers that already
+pass the chart checks, to keep requests low.
+"""
+import logging
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import yfinance as yf
+
+CT = ZoneInfo("America/Chicago")
+log = logging.getLogger("scanner")
+
+
+def get_bars(tickers, interval="5m", period="5d"):
+    """Return {ticker: DataFrame[open, high, low, close, volume]} indexed in Central time."""
+    df = yf.download(
+        list(tickers), interval=interval, period=period, group_by="ticker",
+        auto_adjust=False, prepost=False, progress=False, threads=True,
+    )
+    out = {}
+    for t in tickers:
+        try:
+            sub = df[t] if isinstance(df.columns, pd.MultiIndex) else df
+        except KeyError:
+            log.warning("no data for %s", t)
+            continue
+        sub = sub.rename(columns=str.lower)
+        if "close" not in sub:
+            continue
+        sub = sub.dropna(subset=["close"])[["open", "high", "low", "close", "volume"]]
+        if sub.empty:
+            log.warning("no data for %s", t)
+            continue
+        idx = sub.index
+        if idx.tz is None:
+            idx = idx.tz_localize("America/New_York")
+        sub.index = idx.tz_convert(CT)
+        out[t] = sub.astype(float)
+    return out
+
+
+def get_quote(ticker):
+    """Return (bid, ask, last) or (None, None, None) if Yahoo doesn't give them."""
+    try:
+        info = yf.Ticker(ticker).info
+    except Exception as e:  # network hiccup, rate limit
+        log.warning("quote failed for %s: %s", ticker, e)
+        return None, None, None
+    bid, ask = info.get("bid") or None, info.get("ask") or None
+    last = info.get("regularMarketPrice") or info.get("currentPrice")
+    return bid, ask, last
+
+
+def vix_change():
+    """(VIX level, % change vs prior close) or (None, None)."""
+    try:
+        d = yf.download("^VIX", interval="1d", period="5d", progress=False, auto_adjust=False)
+        closes = d["Close"].squeeze().dropna()
+        if len(closes) < 2:
+            return None, None
+        return float(closes.iloc[-1]), float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100
+    except Exception as e:
+        log.warning("VIX failed: %s", e)
+        return None, None
