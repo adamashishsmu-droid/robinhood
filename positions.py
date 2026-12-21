@@ -19,6 +19,7 @@ def load(path=PATH):
         data = tomllib.load(f)
     data.setdefault("position", [])
     data.setdefault("watch", [])
+    data.setdefault("skip", [])
     return data
 
 
@@ -32,7 +33,7 @@ def _val(v):
 
 def save(data, path=PATH):
     out = ["# Open positions and price watches. Use scanner.py --add / --close to change.", ""]
-    for kind in ("position", "watch"):
+    for kind in ("position", "watch", "skip"):
         for item in data.get(kind, []):
             out.append(f"[[{kind}]]")
             out += [f"{k} = {_val(v)}" for k, v in item.items()]
@@ -88,3 +89,25 @@ def remove_watch(ticker, path=PATH):
     data["watch"] = [w for w in data["watch"] if w["ticker"] != ticker.upper()]
     save(data, path)
     return data
+
+
+def add_skip(ticker, days=7, today=None, path=PATH):
+    """Hide a ticker from the swing scans for `days` calendar days (you passed on it)."""
+    today = today or dt.date.today()
+    data = load(path)
+    data["skip"] = [k for k in data["skip"] if k["ticker"] != ticker.upper()]
+    until = today + dt.timedelta(days=int(days))
+    data["skip"].append({"ticker": ticker.upper(), "until": until.isoformat()})
+    save(data, path)
+    return until
+
+
+def remove_skip(ticker, path=PATH):
+    data = load(path)
+    data["skip"] = [k for k in data["skip"] if k["ticker"] != ticker.upper()]
+    save(data, path)
+
+
+def skipped(data, today=None):
+    today = today or dt.date.today()
+    return {k["ticker"] for k in data.get("skip", []) if dt.date.fromisoformat(k["until"]) >= today}

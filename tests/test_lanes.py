@@ -145,3 +145,15 @@ def test_local_toml_overrides(tmp_path, monkeypatch):
     cfg = scanner.load_cfg()
     assert cfg["alerts"]["ntfy_topic"] == "scalps-abc"
     assert cfg["alerts"]["ntfy_server"] == "https://ntfy.sh"
+
+
+def test_skip_hides_ticker_until_expiry(tmp_path):
+    p = tmp_path / "positions.toml"
+    until = pos.add_skip("ups", 7, TODAY, path=p)
+    assert until == dt.date(2026, 12, 28)
+    book = pos.load(p)
+    assert pos.skipped(book, TODAY) == {"UPS"}
+    assert pos.skipped(book, dt.date(2026, 12, 28)) == {"UPS"}
+    assert pos.skipped(book, dt.date(2026, 12, 29)) == set()
+    pos.remove_skip("UPS", path=p)
+    assert pos.skipped(pos.load(p), TODAY) == set()

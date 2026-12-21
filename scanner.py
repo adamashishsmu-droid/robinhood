@@ -11,6 +11,8 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --close MUU
   python3 scanner.py --watch MU above 806 "MUU recovery level"
   python3 scanner.py --unwatch MU
+  python3 scanner.py --skip UPS [DAYS]  stop alerting on a ticker you passed on (default 7 days)
+  python3 scanner.py --unskip UPS
   python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
   python3 scanner.py --test-alert
   python3 scanner.py --until-evening   run today, stop after the 3:10 evening check
@@ -439,6 +441,8 @@ def main():
     ap.add_argument("--close", metavar="TICKER")
     ap.add_argument("--watch", nargs="+", metavar="X", help="TICKER above|below LEVEL [note]")
     ap.add_argument("--unwatch", metavar="TICKER")
+    ap.add_argument("--skip", nargs="+", metavar="X", help="TICKER [DAYS]: stop alerting on it (default 7 days)")
+    ap.add_argument("--unskip", metavar="TICKER")
     ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
     ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
     ap.add_argument("--test-alert", action="store_true", help="send a test push")
@@ -485,6 +489,12 @@ def main():
         elif args.unwatch:
             pos.remove_watch(args.unwatch)
             print(f"Stopped watching {args.unwatch.upper()}.")
+        elif args.skip:
+            until = pos.add_skip(args.skip[0], args.skip[1] if len(args.skip) > 1 else 7, now.date())
+            print(f"Skipping {args.skip[0].upper()} through {until:%a %b %d}. Undo with --unskip {args.skip[0].upper()}.")
+        elif args.unskip:
+            pos.remove_skip(args.unskip)
+            print(f"{args.unskip.upper()} is back in the scans.")
         elif args.check:
             vwap_check([t.upper() for t in args.check], cfg)
         else:

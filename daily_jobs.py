@@ -30,7 +30,7 @@ def pullback_scan(cfg, today, holidays=(), watchlist_mode=False):
     with tomorrow's trigger price (today's high)."""
     book = pos.load()
     held = pos.held_tickers(book)
-    names = _universe(cfg, held)
+    names = _universe(cfg, held | pos.skipped(book, today))
     daily = data.get_daily(names + cfg["market"]["index_etfs"] + SECTOR_ETFS)
     mkt_ok, vix = _market_ok(daily, cfg)
     log.info("pullback scan: %d names, market ok %s (VIX %s)", len(names), mkt_ok, vix)
@@ -91,7 +91,7 @@ def pullback_scan(cfg, today, holidays=(), watchlist_mode=False):
 def morning_lists(cfg, today):
     """Lane 2 candidates (technicals pass, catalyst unchecked) and lane 3 upcoming earnings."""
     book = pos.load()
-    names = _universe(cfg, pos.held_tickers(book))
+    names = _universe(cfg, pos.held_tickers(book) | pos.skipped(book, today))
     daily = data.get_daily(names)
     cands, earn_list = [], []
     for t in names:
