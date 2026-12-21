@@ -14,7 +14,7 @@ LANES = ("scalp", "catalyst", "earnings", "pullback", "hold")
 
 def load(path=PATH):
     if not path.exists():
-        return {"position": [], "watch": []}
+        return {"position": [], "watch": [], "skip": []}
     with open(path, "rb") as f:
         data = tomllib.load(f)
     data.setdefault("position", [])
