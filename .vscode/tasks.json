@@ -3,7 +3,10 @@
   "version": "2.0.0",
   "tasks": [
     { "label": "Status check", "type": "shell", "command": "python3 scanner.py --status", "problemMatcher": [] },
-    { "label": "Open dashboard", "type": "shell", "command": "python3 dashboard.py --open", "problemMatcher": [] },
+    { "label": "Dashboard in VS Code", "type": "shell", "command": "echo ${input:openDashboard}",
+      "presentation": { "reveal": "never" }, "problemMatcher": [],
+      "runOptions": { "runOn": "folderOpen" } },
+    { "label": "Dashboard in browser", "type": "shell", "command": "python3 dashboard.py --open", "problemMatcher": [] },
     { "label": "Show phone link", "type": "shell", "command": "python3 dashboard.py --link", "problemMatcher": [] },
     { "label": "Positions with P&L", "type": "shell", "command": "python3 scanner.py --positions", "problemMatcher": [] },
     { "label": "Mark checked (morning list)", "type": "shell",
@@ -18,6 +21,7 @@
     { "label": "Watch the log", "type": "shell", "command": "tail -n 40 -f logs/scanner.log", "isBackground": true, "problemMatcher": [] }
   ],
   "inputs": [
+    { "id": "openDashboard", "type": "command", "command": "simpleBrowser.show", "args": "http://localhost:8765/" },
     { "id": "tickers", "type": "promptString", "description": "Tickers Claude checked, separated by spaces (e.g. META DIS)" },
     { "id": "ticker", "type": "promptString", "description": "Ticker" },
     { "id": "days", "type": "promptString", "description": "Days to skip", "default": "7" },

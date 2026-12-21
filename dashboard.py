@@ -169,22 +169,26 @@ class App:
         self.today_fn = today_fn or dt.date.today
         self.token = cfg.get("dashboard", {}).get("token", "")
 
-    def authorized(self, query, cookies):
+    def authorized(self, query, cookies, client=None):
+        # requests from this Mac itself (your browser, VS Code's Simple Browser) don't need the key;
+        # anything coming over a network (your phone via Tailscale) does
+        if client in ("127.0.0.1", "::1"):
+            return True
         given = query.get("k") or cookies.get("k") or ""
         return bool(self.token) and hmac.compare_digest(given, self.token)
 
-    def handle(self, method, path, query, form, cookies):
+    def handle(self, method, path, query, form, cookies, client=None):
         """Returns (status, headers dict, body str)."""
         if path in ("/manifest.json",):
             return 200, {"Content-Type": "application/manifest+json"}, json.dumps(
                 {"name": "Trading desk", "short_name": "Desk", "display": "standalone", "start_url": "/",
                  "background_color": "#0f1115", "theme_color": "#0f1115"})
-        if not self.authorized(query, cookies):
+        if not self.authorized(query, cookies, client):
             return 403, {"Content-Type": "text/html; charset=utf-8"}, (
                 "<meta name=viewport content='width=device-width'><p style='font:16px system-ui;padding:16px'>"
                 "Open the dashboard with the link from <code>python3 dashboard.py --link</code>.</p>")
         set_cookie = {}
-        if query.get("k"):
+        if query.get("k") and self.token and hmac.compare_digest(query["k"], self.token):
             set_cookie = {"Set-Cookie": f"k={self.token}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax"}
         if method == "GET" and path == "/":
             if query.get("k"):   # drop the key from the address bar once the cookie is set
@@ -435,7 +439,7 @@ def make_handler(app):
                 if k:
                     cookies[k] = v
             try:
-                status, headers, body = app.handle(method, u.path, query, form, cookies)
+                status, headers, body = app.handle(method, u.path, query, form, cookies, self.client_address[0])
             except Exception:
                 log.exception("dashboard error")
                 status, headers, body = 500, {"Content-Type": "text/plain"}, "Something went wrong; see logs/dashboard.log"
@@ -461,7 +465,7 @@ def make_handler(app):
 def links(cfg):
     d = cfg.get("dashboard", {})
     port = d.get("port", DEFAULT_PORT)
-    out = [f"On this Mac:   http://localhost:{port}/?k={d.get('token', '')}"]
+    out = [f"On this Mac:   http://localhost:{port}/"]
     if d.get("url"):
         out.append(f"On your phone: {d['url'].rstrip('/')}/?k={d.get('token', '')}")
     return out
@@ -501,7 +505,7 @@ def main():
     if args.link:
         return print("\n".join(links(cfg)))
     if args.open:
-        return subprocess.run(["open", links(cfg)[0].split()[-1]])
+        return subprocess.run(["open", f"http://localhost:{cfg['dashboard'].get('port', DEFAULT_PORT)}/"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         handlers=[logging.StreamHandler(), logging.FileHandler(LOGS / "dashboard.log")])
     port = cfg["dashboard"].get("port", DEFAULT_PORT)

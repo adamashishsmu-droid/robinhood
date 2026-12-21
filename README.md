@@ -157,9 +157,11 @@ If you install Tailscale after the dashboard, run `python3 dashboard.py --setup`
 
 ## VS Code / Antigravity
 
-File → Open Folder → your home folder → `scalp-scanner`. Then **Terminal → Run Task…** has
-one-click buttons: Status check, Open dashboard, Mark checked, Skip, Add/Close a position,
-Update scanner, Watch the log. The terminal inside the editor (Ctrl+`) takes every command here.
+File → Open Folder → your home folder → `scalp-scanner`. The dashboard opens in a VS Code tab
+by itself (the first time, click **Allow** when VS Code asks about automatic tasks). To reopen
+it: **Terminal → Run Task… → Dashboard in VS Code**, or Cmd+Shift+P → "Simple Browser: Show" →
+`http://localhost:8765`. Run Task also has: Status check, Mark checked, Skip, Add/Close a
+position, Update scanner, Watch the log. The terminal inside the editor (Ctrl+`) takes every command here.
 
 Updating from now on: `bash update.sh` (or the **Update scanner** task). It downloads, runs the
 tests, and restarts the scanner and dashboard on the new version.

@@ -31,6 +31,9 @@ def test_needs_key(tmp_path, monkeypatch):
     status, headers, _ = app.handle("GET", "/", {"k": "secret-key"}, {}, {})
     assert status == 303 and "k=secret-key" in headers["Set-Cookie"]
     assert app.handle("GET", "/", {}, {}, {"k": "secret-key"})[0] == 200
+    # this Mac itself (browser / VS Code Simple Browser) needs no key; other devices still do
+    assert app.handle("GET", "/", {}, {}, {}, "127.0.0.1")[0] == 200
+    assert app.handle("GET", "/", {}, {}, {}, "100.101.102.103")[0] == 403
 
 
 def test_page_shows_position_and_move(tmp_path, monkeypatch):
