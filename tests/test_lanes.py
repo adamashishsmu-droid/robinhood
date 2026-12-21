@@ -197,3 +197,15 @@ def test_move_refs_ignore_todays_bar():
     today = idx[-1].date()
     prev, atr = monitor.move_refs({"X": d}, today)["X"]
     assert prev == 100.0 and abs(atr - 4.0) < 1e-6
+
+
+def test_daily_bars_keep_trading_date(monkeypatch):
+    import data
+    idx = pd.DatetimeIndex(["2026-12-18", "2026-12-21"]).tz_localize("America/New_York")
+    raw = pd.DataFrame({"Open": [1.0, 2], "High": [1.0, 2], "Low": [1.0, 2], "Close": [1.0, 2],
+                        "Volume": [1.0, 2]}, index=idx)
+    monkeypatch.setattr(data.yf, "download", lambda *a, **k: raw)
+    d = data.get_bars(["X"], interval="1d")["X"]
+    assert list(d.index.date) == [dt.date(2026, 12, 18), dt.date(2026, 12, 21)]
+    prev, _ = (float(d["close"].iloc[0]), None)
+    assert d[d.index.date < dt.date(2026, 12, 21)]["close"].iloc[-1] == 1.0

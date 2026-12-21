@@ -37,7 +37,12 @@ def get_bars(tickers, interval="5m", period="5d"):
         idx = sub.index
         if idx.tz is None:
             idx = idx.tz_localize("America/New_York")
-        sub.index = idx.tz_convert(CT)
+        if interval[-1] in "dk" or interval.endswith("mo"):
+            # daily/weekly bars are stamped midnight New York; converting that to Central
+            # would date today's bar as yesterday, so keep the trading date itself.
+            sub.index = pd.DatetimeIndex(idx.tz_convert("America/New_York").date).tz_localize(CT)
+        else:
+            sub.index = idx.tz_convert(CT)
         out[t] = sub.astype(float)
     return out
 
