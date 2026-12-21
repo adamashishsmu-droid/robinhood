@@ -52,6 +52,26 @@ cd ~/Desktop/scalp-scanner && python3 scanner.py
 Start it before 8:40 CT and leave the Terminal window open until about 3:15. Keep the Mac awake
 while it's plugged in. Stop it with Ctrl+C.
 
+### Auto-start (no Terminal needed)
+
+```
+cd ~/Desktop/scalp-scanner && bash install_autostart.sh
+```
+
+After that the scanner starts by itself at 8:25 CT Monday to Friday, keeps the Mac awake while it
+runs, and stops after the 3:10 evening check. On market holidays it exits right away. It moves the
+folder to `~/scalp-scanner` (macOS won't let background jobs read the Desktop) and leaves a
+shortcut on the Desktop, so the update command still works.
+
+- Start it now on a weekday: `launchctl kickstart gui/$(id -u)/com.tradingdesk.scanner`
+- Watch it: `tail -f ~/scalp-scanner/logs/scanner.log`
+- Wake a sleeping Mac in time (optional): `sudo pmset repeat wakeorpoweron MTWRF 08:20:00`
+- Turn it off: `bash ~/scalp-scanner/uninstall_autostart.sh`
+
+Only one copy runs at a time. If you start it by hand while the auto-start copy is running, the
+second one says so and quits, so you never get double alerts. The Mac must be on, plugged in, and
+logged in, with the lid open.
+
 ## Telling it about your trades
 
 The monitor only knows what you add. **Run --add after every fill and --close after every exit.**

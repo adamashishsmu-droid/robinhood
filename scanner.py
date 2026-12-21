@@ -13,9 +13,11 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --unwatch MU
   python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
   python3 scanner.py --test-alert
+  python3 scanner.py --until-evening   run today, stop after the 3:10 evening check
 """
 import argparse
 import csv
+import os
 import datetime as dt
 import logging
 import subprocess
@@ -241,13 +243,20 @@ class Scanner:
         except Exception:
             log.exception("%s failed; will retry next time", getattr(fn, "__name__", fn))
 
-    def run_forever(self):
+    def run_forever(self, until_evening=False, now_fn=None, sleep=time.sleep):
+        """Main loop. With until_evening=True (what the auto-start uses) it exits on a
+        closed day and right after the evening check, so it only runs during market hours."""
         cfg = self.cfg
         step = cfg["schedule"]["scan_every_minutes"]
-        log.info("scanner started (all lanes); Ctrl+C to stop")
+        now_fn = now_fn or (lambda: dt.datetime.now(CT))
+        log.info("scanner started (all lanes)%s; Ctrl+C to stop",
+                 ", will stop after the evening check" if until_evening else "")
         while True:
-            now = dt.datetime.now(CT)
+            now = now_fn()
             w = windows(now, cfg)
+            if until_evening and not w:
+                log.info("market closed today (%s): nothing to do, exiting", now.date())
+                return "closed"
             if w:
                 at = lambda hhmm: dt.datetime.combine(now.date(), hm(hhmm), tzinfo=CT)
                 if now < w["close"]:
@@ -273,7 +282,10 @@ class Scanner:
                 ev = w["close"] + dt.timedelta(minutes=cfg["swing"]["evening_check_minutes_after_close"])
                 if self._once_today(now, "evening", ev) and now < ev + dt.timedelta(hours=3):
                     self._safe(self.evening_job, now)
-            time.sleep(self._seconds_to_next(now, step, w))
+                if until_evening and ((now.date(), "evening") in self.done or now >= ev + dt.timedelta(hours=3)):
+                    log.info("evening check done: scanner stopping until the next trading day")
+                    return "done"
+            sleep(self._seconds_to_next(now, step, w))
 
     # ----- jobs -----
     def morning_job(self, now, push=True):
@@ -352,6 +364,27 @@ class Scanner:
         return max(5, (nxt - now).total_seconds())
 
 
+def acquire_lock(path=None):
+    """Only one scanner at a time, so a manual run and the auto-start can't double-push.
+    The OS drops the lock when the process ends, even after a crash."""
+    import fcntl
+    path = Path(path or HERE / "logs" / "scanner.lock")
+    path.parent.mkdir(exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        other = f.read().strip()
+        f.close()
+        return None, other
+    f.seek(0)
+    f.truncate()
+    f.write(str(os.getpid()))
+    f.flush()
+    return f, None
+
+
 def print_positions(s, now):
     book = pos.load()
     if not book["position"] and not book["watch"]:
@@ -409,6 +442,8 @@ def main():
     ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
     ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
     ap.add_argument("--test-alert", action="store_true", help="send a test push")
+    ap.add_argument("--until-evening", action="store_true",
+                    help="run all day but exit after the evening check (and at once on closed days); used by auto-start")
     args = ap.parse_args()
     (HERE / "logs").mkdir(exist_ok=True)
     logging.basicConfig(
@@ -453,7 +488,11 @@ def main():
         elif args.check:
             vwap_check([t.upper() for t in args.check], cfg)
         else:
-            s.run_forever()
+            lock, other = acquire_lock()
+            if not lock:
+                log.warning("Another scanner is already running (pid %s). Not starting a second one.", other)
+                return
+            s.run_forever(until_evening=args.until_evening)
     except ValueError as e:
         ap.exit(1, f"error: {e}\n")
 

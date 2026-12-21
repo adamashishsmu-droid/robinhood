@@ -1,0 +1,54 @@
+#!/bin/bash
+# Makes the scanner start by itself at 8:25 CT every weekday and stop after the
+# 3:10 evening check. Run once:  bash install_autostart.sh
+set -euo pipefail
+LABEL=com.tradingdesk.scanner
+SRC="$(cd "$(dirname "$0")" && pwd -P)"
+DEST="$HOME/scalp-scanner"
+
+# macOS blocks background jobs from reading the Desktop, so the folder lives in your
+# home folder and ~/Desktop/scalp-scanner becomes a shortcut to it (same commands work).
+if [ "$SRC" != "$DEST" ]; then
+  if [ -e "$DEST" ]; then echo "Stop: $DEST already exists. Move it away and run again."; exit 1; fi
+  mv "$SRC" "$DEST"
+  ln -s "$DEST" "$SRC"
+  echo "Moved the scanner to $DEST (shortcut left at $SRC)."
+fi
+cd "$DEST"
+
+PY="$(python3 -c 'import sys; print(sys.executable)')"
+"$PY" -c 'import yfinance, pandas' || { echo "Stop: $PY can't import yfinance. Run: python3 -m pip install -r requirements.txt"; exit 1; }
+
+TZ_NOW="$(date +%Z)"
+case "$TZ_NOW" in CST|CDT) ;; *) echo "Note: this Mac's clock is on $TZ_NOW, not Central. The 8:25 start uses the Mac's time zone.";; esac
+
+mkdir -p logs "$HOME/Library/LaunchAgents"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DAYS=""
+for d in 1 2 3 4 5; do
+  DAYS="$DAYS<dict><key>Weekday</key><integer>$d</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>25</integer></dict>"
+done
+cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/caffeinate</string><string>-i</string>
+    <string>$PY</string><string>$DEST/scanner.py</string><string>--until-evening</string>
+  </array>
+  <key>WorkingDirectory</key><string>$DEST</string>
+  <key>StartCalendarInterval</key><array>$DAYS</array>
+  <key>StandardOutPath</key><string>$DEST/logs/launchd.log</string>
+  <key>StandardErrorPath</key><string>$DEST/logs/launchd.log</string>
+</dict></plist>
+PL
+
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+echo
+echo "Done. The scanner now starts at 8:25 CT Mon-Fri and stops after the 3:10 evening check."
+echo "Holidays: it sees the market is closed and exits right away."
+echo "Start it now (during market hours):  launchctl kickstart gui/$(id -u)/$LABEL"
+echo "Watch it:                            tail -f $DEST/logs/scanner.log"
+echo "Turn auto-start off:                 bash $DEST/uninstall_autostart.sh"
