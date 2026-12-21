@@ -55,7 +55,7 @@ def market_state(bars_by_ticker, now, cfg, vwaps=None):
     return "mixed", states
 
 
-def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_note=None):
+def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_note=None, loose=False):
     """Everything that needs only bars (no quote). Returns a Result.
 
     vwap_1m: VWAP from 1-minute bars when available (closer to Robinhood/Fidelity
@@ -91,13 +91,17 @@ def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_
     if abs(pct_above) < s.get("vwap_close_call_pct", 0.2):
         r.warnings.append(f"VWAP close call ({pct_above:+.2f}%): confirm price is above VWAP "
                           "on the Fidelity chart before buying.")
-    r.musts.append(("VWAP", price > vwap and pct_above <= s["max_pct_above_vwap"],
-                    f"{price:.2f} vs VWAP {vwap:.2f} ({pct_above:+.2f}%)"))
+    tol = s.get("heads_up_vwap_tolerance_pct", 1.0) if loose else 0.0
+    r.musts.append(("VWAP", pct_above > -tol and pct_above <= s["max_pct_above_vwap"],
+                    f"{price:.2f} vs VWAP {vwap:.2f} ({pct_above:+.2f}%)" + (" ~" if loose else "")))
     r.musts.append(("EMA", e9 > e20 and price > e9 and price > e20,
                     f"9 EMA {e9:.2f} / 20 EMA {e20:.2f}"))
     r.musts.append(("ADX", adx >= s["min_adx"], f"ADX {adx:.1f} (need {s['min_adx']})"))
     vol_ok = bar_vol >= s["min_bar_shares"] or bar_dollars >= s["min_bar_dollars"]
-    r.musts.append(("Volume", vol_ok, f"last 5-min bar {bar_vol:,.0f} sh / ${bar_dollars/1e6:.1f}M"))
+    if loose:   # Yahoo volume can't be trusted: show it, Claude checks the real number
+        r.warnings.append(f"Volume unchecked (Yahoo says {bar_vol:,.0f} sh)")
+    else:
+        r.musts.append(("Volume", vol_ok, f"last 5-min bar {bar_vol:,.0f} sh / ${bar_dollars/1e6:.1f}M"))
 
     # GRADEs
     r.grades.append(("RSI", s["rsi_low"] <= rsi <= s["rsi_high"], f"RSI {rsi:.1f}"))
@@ -112,14 +116,17 @@ def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_
     return r
 
 
-def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0):
+def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, loose=False):
     """Spread MUST, stop/target grade, market penalty, score and the ticket."""
     s = cfg["scalp"]
     if bid and ask and ask > bid:
         spread = ask - bid
         spread_pct = spread / ask * 100
         ok = spread_pct <= s["max_spread_pct"] or spread <= 0.0101
-        r.musts.append(("Spread", ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"))
+        if loose:
+            r.warnings.append(f"Spread {spread*100:.0f}c ({spread_pct:.3f}%) per Yahoo")
+        else:
+            r.musts.append(("Spread", ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"))
     else:
         ask = r.price
         r.warnings.append("No live bid/ask from Yahoo: check the spread on Fidelity "
@@ -160,9 +167,10 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0):
     return r
 
 
-def needed_score(now, cfg):
+def needed_score(now, cfg, heads_up=False):
     h, m = map(int, cfg["scalp"]["stricter_after"].split(":"))
-    return 9 if (now.hour, now.minute) >= (h, m) else cfg["scalp"]["min_score"]
+    base = 9 if (now.hour, now.minute) >= (h, m) else cfg["scalp"]["min_score"]
+    return base - cfg["scalp"].get("heads_up_score_slack", 1) if heads_up else base
 
 
 def format_ticket(r: Result, flat_by: str, max_risk: float) -> str:
@@ -180,3 +188,19 @@ def format_ticket(r: Result, flat_by: str, max_risk: float) -> str:
     ]
     lines += [f"! {w}" for w in r.warnings]
     return "\n".join(lines)
+
+
+def format_heads_up(r: Result, lane: str) -> tuple[str, str]:
+    """Short push: a possible setup to bring to Claude, not a buy signal."""
+    t = r.ticket or {}
+    title = f"Check with Claude: {r.ticker} {lane} ~{r.score}/10"
+    lines = [f"Possible {lane} setup on rough (Yahoo) data. Don't buy yet.",
+             f'Open the Claude chat and send: "check {r.ticker} {lane}"']
+    if t:
+        lines.append(f"Rough idea: buy ~{t['shares']} @ {t['entry']:.2f}, stop {t['stop']:.2f}, "
+                     f"target {t['target']:.2f}")
+    fails = [n for n, ok, _ in r.grades if not ok]
+    if fails:
+        lines.append("Weak spots: " + ", ".join(fails))
+    lines += [f"Note: {w}" for w in r.warnings if not w.startswith("Data check")]
+    return title, "\n".join(lines)

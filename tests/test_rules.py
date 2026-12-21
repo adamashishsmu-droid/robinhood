@@ -91,3 +91,21 @@ def test_stricter_after_one():
 def test_event_quiet():
     assert scanner.in_event_quiet(dt.datetime(2026, 12, 23, 7, 20, tzinfo=CT), CFG)
     assert not scanner.in_event_quiet(dt.datetime(2026, 12, 23, 7, 31, tzinfo=CT), CFG)
+
+
+def test_heads_up_mode_is_looser_and_short():
+    now = dt.datetime(2026, 12, 22, 10, 0, 30, tzinfo=CT)
+    b = trending_bars(now)
+    b.iloc[-1, b.columns.get_loc("volume")] = 10.0          # Yahoo says tiny volume
+    last = b["close"].iloc[-1]
+    strict = rules.chart_checks("T", "bull", b, now, CFG)
+    assert "Volume" in [n for n, ok, _ in strict.musts if not ok]
+    loose = rules.chart_checks("T", "bull", b, now, CFG, vwap_1m=last * 1.005, loose=True)  # 0.5% under VWAP
+    assert loose.musts_pass
+    rules.apply_quote_and_ticket(loose, last - 0.10, last, "risk_on", now, CFG, loose=True)  # wide spread
+    assert loose.ticket
+    title, body = rules.format_heads_up(loose, "scalp")
+    assert title.startswith("Check with Claude: T scalp")
+    assert "Don't buy yet" in body and 'send: "check T scalp"' in body
+    assert rules.needed_score(now, CFG, heads_up=True) == 7
+    assert rules.needed_score(now.replace(hour=13), CFG, heads_up=True) == 8

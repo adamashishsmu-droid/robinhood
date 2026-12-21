@@ -7,6 +7,10 @@ ntfy_topic = "CHANGE-ME-to-something-random-8h3k2q"
 ntfy_server = "https://ntfy.sh"
 flatten_reminder = true          # push a reminder 5 min before the flat time
 repeat_minutes = 30              # don't re-alert the same ticker within this window
+# "heads_up": pushes say "Check with Claude: TICKER" and you confirm in the chat before buying
+#             (looser first pass, because Yahoo's volume/VWAP can't be trusted).
+# "ticket":   pushes are full buy tickets (only with a reliable data source).
+mode = "heads_up"
 
 [schedule]
 open = "08:30"                   # Central time
@@ -49,6 +53,8 @@ rsi_high = 72
 min_relvol = 1.2
 max_target_atr = 3.0
 vwap_close_call_pct = 0.2        # within this of VWAP: ticket says confirm on Fidelity
+heads_up_vwap_tolerance_pct = 1.0  # heads-up mode: allow price up to 1% under Yahoo's VWAP
+heads_up_score_slack = 1           # heads-up mode: alert one point below the real bar (7, or 8 after 1:00)
 min_score = 8
 stricter_after = "13:00"         # after this, need 9/10
 

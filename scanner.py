@@ -145,8 +145,7 @@ class Scanner:
             note = None
         else:
             vwaps = one_minute_vwaps(syms)
-            note = ("Data check: VWAP and volume are from Yahoo, which is unreliable. Confirm price is "
-                    "above VWAP and the 5-min volume on Fidelity before buying (add Alpaca keys to fix).")
+            note = None
         mkt, states = rules.market_state(bars, now, cfg, vwaps)
         vix, vix_chg = data.vix_change()
         risk_scale = 0.5 if vix_chg is not None and vix_chg > cfg["market"]["vix_spike_pct"] else 1.0
@@ -155,7 +154,8 @@ class Scanner:
                  f"{vix:.2f}" if vix else "?", f"{vix_chg:+.1f}" if vix_chg is not None else "?",
                  " -> HALF SIZE" if risk_scale < 1 else "")
 
-        need = rules.needed_score(now, cfg)
+        heads_up = cfg["alerts"].get("mode", "heads_up") == "heads_up"
+        need = rules.needed_score(now, cfg, heads_up)
         w = windows(now, cfg)
         flat_by = clock(w["flat"]) if w else "2:25"
         results = []
@@ -163,10 +163,10 @@ class Scanner:
             if t not in bars:
                 continue
             r = rules.chart_checks(t, side, bars[t], now, cfg, vwaps.get(t),
-                                   av.get(t, {}).get("bar_volume"), note)
+                                   av.get(t, {}).get("bar_volume"), note, loose=heads_up)
             if r.musts_pass:  # only spend a quote request on chart passes
                 bid, ask, _ = data.get_quote(t)
-                rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale)
+                rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale, loose=heads_up)
             results.append(r)
             self._log_row(now, r)
 
@@ -177,8 +177,11 @@ class Scanner:
 
         for r in results:
             if r.ticket and r.score >= need and self._should_alert(r, now):
-                body = rules.format_ticket(r, flat_by, cfg["scalp"]["max_risk"])
-                title = f"{r.ticker} scalp {r.score}/10 - buy {r.ticket['shares']} @ {r.ticket['entry']:.2f}"
+                if heads_up:
+                    title, body = rules.format_heads_up(r, "scalp")
+                else:
+                    body = rules.format_ticket(r, flat_by, cfg["scalp"]["max_risk"])
+                    title = f"{r.ticker} scalp {r.score}/10 - buy {r.ticket['shares']} @ {r.ticket['entry']:.2f}"
                 log.info("TICKET\n%s\n%s", title, body)
                 if push:
                     alerts.push(cfg, title, body)
@@ -295,6 +298,8 @@ class Scanner:
             log.info("PULLBACK TICKET\n%s\n%s", title, body)
             key = (now.date(), "pb ticket " + r.ticker)
             if push and key not in self.done:
+                if self.cfg["alerts"].get("mode", "heads_up") == "heads_up":
+                    title, body = rules.format_heads_up(r, "pullback")
                 alerts.push(self.cfg, title, body)
                 self.done.add(key)
         if watch:

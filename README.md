@@ -3,6 +3,13 @@
 Runs the LEDGER.md checks for all four lanes and pushes to your phone through ntfy.
 **It never places orders.** You trade on Fidelity.
 
+**How you use it (heads-up mode, the default):** a push like "Check with Claude: TQQQ scalp ~8/10"
+means *possible* setup, not a buy. Open the Claude chat and send "check TQQQ scalp". Claude
+re-checks it on Robinhood's data and gives the go or no-go with the exact ticket. The first pass
+is deliberately a little loose (alerts at 7/10, or 8/10 after 1:00; price up to 1% under Yahoo's
+VWAP; volume and spread unchecked) because Yahoo's intraday volume is wrong for many ETFs.
+Position monitor and evening alerts are price-based and can be acted on directly.
+
 | Lane | What the scanner does | When (CT) |
 |---|---|---|
 | 1. Scalp | Full checks on 5-min bars, ticket with shares / limit / OCO | Every 5 min, 8:45–2:10 |
