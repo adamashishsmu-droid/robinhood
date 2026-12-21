@@ -117,6 +117,13 @@ down, you get a push: "Big move: AMAT +5.8% (2.0 ATR), check with Claude". Send 
 `check AMAT move`. If a 1+ ATR rally gives back half, you get one "rally fading" push.
 Each level fires once a day. Change the levels in config.toml under [moves].
 
+### Daily recap (2:30 CT)
+
+Thirty minutes before the close (2:30 CT, or 11:30 on half days) you get one push: every alert
+today, trades you logged (opened/closed), each holding's move and P&L, today's change in
+dollars, what you checked/skipped, and what's still to come. Preview it any time with
+`python3 scanner.py --recap` (add `--push` to send it). Turn it off with `daily_recap = false`.
+
 ### Health check
 
 ```

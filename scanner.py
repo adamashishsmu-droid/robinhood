@@ -6,6 +6,7 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --pullback      one pullback-swing scan now
   python3 scanner.py --morning       lane 2 catalyst + lane 3 earnings lists now
   python3 scanner.py --evening       evening position check now
+  python3 scanner.py --recap         today's progress recap (sent automatically at 2:30 CT)
   python3 scanner.py --positions     open positions with live P&L
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 [2026-12-17]
   python3 scanner.py --close MUU
@@ -312,6 +313,10 @@ class Scanner:
                         self._safe(self.scan, now)
                 if w["open"] <= now < w["close"]:
                     self._safe(self.monitor_job, now)
+                recap_at = w["close"] - dt.timedelta(minutes=cfg["alerts"].get("recap_minutes_before_close", 30))
+                if cfg["alerts"].get("daily_recap", True) and now < w["close"] and \
+                        self._once_today(now, "recap", recap_at):
+                    self._safe(self.recap_job, now)
                 if cfg["alerts"]["flatten_reminder"] and self._once_today(
                         now, "flatten", w["flat"] - dt.timedelta(minutes=5)) and now < w["close"]:
                     alerts.push(cfg, f"Flatten scalps by {clock(w['flat'])} CT",
@@ -395,6 +400,23 @@ class Scanner:
                 alerts.push(self.cfg, title, body, priority="high" if big else "default",
                             tags="rocket" if key.endswith((":up:1", ":up:2", ":up:3")) else "eyes")
         return prices
+
+    def recap_job(self, now, push=True):
+        book = pos.load()
+        held = sorted(pos.held_tickers(book))
+        prices = data.get_last_prices(held) if held else {}
+        refs = monitor.move_refs(data.get_daily(held, period="3mo"), now.date()) if held else {}
+        w = windows(now, self.cfg)
+        ev = (w["close"] + dt.timedelta(minutes=self.cfg["swing"]["evening_check_minutes_after_close"])) if w else None
+        later = (f"evening check at {clock(ev)} (positions + tomorrow's pullback watchlist), "
+                 "then the scanner stops until 8:25 next trading day") if ev else "nothing (market closed)"
+        title, body = monitor.day_recap(book, prices, refs, alerts.today_alerts(today=now.date()),
+                                        pos.trades_on(now.date()), pos.checked(book, now.date()),
+                                        pos.skipped(book, now.date()), now, later)
+        log.info("RECAP %s\n%s", title, body)
+        if push:
+            alerts.push(self.cfg, title, body, priority="default", tags="clipboard")
+        return title, body
 
     def evening_job(self, now, push=True):
         items = daily_jobs.evening(self.cfg, now.date(), holidays(self.cfg))
@@ -583,6 +605,7 @@ def main():
     ap.add_argument("--pullback", action="store_true", help="one pullback scan now")
     ap.add_argument("--morning", action="store_true", help="catalyst + earnings lists now")
     ap.add_argument("--evening", action="store_true", help="evening position check now")
+    ap.add_argument("--recap", action="store_true", help="today's progress recap now (add --push to send it)")
     ap.add_argument("--positions", action="store_true", help="show positions with live P&L")
     ap.add_argument("--add", nargs="+", metavar="X", help="TICKER LANE SHARES ENTRY STOP TARGET [OPENED]")
     ap.add_argument("--close", metavar="TICKER")
@@ -623,6 +646,8 @@ def main():
             s.pullback_job(now, push=args.push)
         elif args.morning:
             s.morning_job(now, push=args.push)
+        elif args.recap:
+            print("\n".join(s.recap_job(now, push=args.push)))
         elif args.evening:
             s.evening_job(now, push=args.push)
         elif args.positions:

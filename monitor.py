@@ -145,3 +145,53 @@ def evening_alerts(data, daily, cfg, today: dt.date, holidays=()):
                     f"\nOpen swing risk (lanes 2+4): ${pos.swing_risk(data):,.2f} of "
                     f"${cfg['pullback']['combined_risk_cap']:,.0f}"))
     return out
+
+
+def day_recap(data, prices, refs, todays_alerts, trades, checked, skipped, now, still_to_come):
+    """(title, body) for the 2:30 progress notification."""
+    def money(x):
+        return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
+    shown = [a for a in todays_alerts if not a["title"].startswith(("Scanner test", "Dashboard test", "Today's recap"))]
+    kinds = {"Check with Claude": 0, "Big move": 0, "Morning lists": 0, "Flatten": 0}
+    for a in shown:
+        for k in kinds:
+            if a["title"].startswith(k):
+                kinds[k] += 1
+    lines = [f"ALERTS TODAY ({len(shown)})"]
+    lines += [f"{a['time'][11:16]} {a['title']}" for a in reversed(shown)] or ["none"]
+
+    lines += ["", "TRADES TODAY"]
+    tl = [f"{'Bought' if act == 'opened' else 'Closed'} {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"
+          for act, t in trades]
+    lines += tl or ["none logged (add fills in the dashboard so the scanner watches them)"]
+
+    lines += ["", "HOLDINGS"]
+    open_pnl = day_pnl = 0.0
+    for p in data["position"]:
+        t, px = p["ticker"], prices.get(p["ticker"])
+        if px is None:
+            lines.append(f"{t}: no price")
+            continue
+        pnl = (px - p["entry"]) * p["shares"]
+        open_pnl += pnl
+        day = ""
+        if t in refs:
+            prev, atr = refs[t]
+            day_pnl += (px - prev) * p["shares"]
+            day = f" today {(px / prev - 1) * 100:+.1f}% ({(px - prev) / atr:+.1f} ATR),"
+        lines.append(f"{t} {px:.2f}:{day} open P&L {money(pnl)}")
+    if data["position"]:
+        lines.append(f"Total open P&L {money(open_pnl)} · today's change {money(day_pnl)}")
+    else:
+        lines.append("none")
+
+    if checked or skipped:
+        lines += ["", "Checked today: " + (" ".join(sorted(checked)) or "none") +
+                  " · Skipped: " + (" ".join(sorted(skipped)) or "none")]
+    lines += ["", "Still to come: " + still_to_come]
+
+    n_checks = kinds["Check with Claude"]
+    title = (f"Today's recap: {n_checks} setup{'s' if n_checks != 1 else ''} to check, "
+             f"{kinds['Big move']} big move{'s' if kinds['Big move'] != 1 else ''}, "
+             f"day {money(day_pnl)}")
+    return title, "\n".join(lines)

@@ -42,6 +42,34 @@ def save(data, path=PATH):
     path.write_text("\n".join(out))
 
 
+def _log_trade(path, action, p):
+    import json
+    try:
+        f = Path(path).parent / "logs" / "trades.jsonl"
+        f.parent.mkdir(exist_ok=True)
+        with open(f, "a") as fh:
+            fh.write(json.dumps({"date": dt.date.today().isoformat(), "action": action, **p}) + "\n")
+    except OSError:
+        pass
+
+
+def trades_on(day, path=PATH):
+    """[(action, position dict)] logged on `day` (adds and closes)."""
+    import json
+    out = []
+    try:
+        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
+            try:
+                t = json.loads(ln)
+            except ValueError:
+                continue
+            if t.get("date") == day.isoformat():
+                out.append((t.pop("action"), t))
+    except OSError:
+        pass
+    return out
+
+
 def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
     if lane not in LANES:
         raise ValueError(f"lane must be one of {', '.join(LANES)}")
@@ -53,16 +81,19 @@ def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
         ticker=ticker, lane=lane, shares=int(shares), entry=float(entry), stop=float(stop),
         target=float(target), opened=opened or dt.date.today().isoformat()))
     save(data, path)
+    _log_trade(path, "opened", data["position"][-1])
     return data
 
 
 def close(ticker, path=PATH):
     data = load(path)
-    before = len(data["position"])
+    gone = [p for p in data["position"] if p["ticker"] == ticker.upper()]
     data["position"] = [p for p in data["position"] if p["ticker"] != ticker.upper()]
-    if len(data["position"]) == before:
+    if not gone:
         raise ValueError(f"{ticker.upper()} isn't in positions.toml")
     save(data, path)
+    for p in gone:
+        _log_trade(path, "closed", p)
     return data
 
 

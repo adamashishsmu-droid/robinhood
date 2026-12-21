@@ -20,7 +20,7 @@ class FakeClock:
 def stubbed(clock, tmp):
     s = scanner.Scanner(CFG, done_path=tmp / "done.txt")
     ran = []
-    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job"):
+    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job", "recap_job"):
         setattr(s, job, lambda now, *a, _j=job, **k: ran.append((_j, now)))
     return s, ran
 
@@ -33,6 +33,8 @@ def test_until_evening_stops_after_evening_check(monkeypatch, tmp_path):
     names = [j for j, _ in ran]
     assert "morning_job" in names and names[-1] == "evening_job"
     assert "scan" in names and "monitor_job" in names
+    recaps = [t for j, t in ran if j == "recap_job"]
+    assert len(recaps) == 1 and recaps[0].strftime("%H:%M") == "14:30"
     assert clock.t < dt.datetime(2026, 12, 22, 15, 20, tzinfo=CT)
 
 
@@ -67,3 +69,11 @@ def test_done_survives_restart(tmp_path):
     d.add((today, "morning"))
     assert (today, "morning") in scanner.DoneToday(p, today)          # restart same day: remembered
     assert len(scanner.DoneToday(p, dt.date(2026, 12, 22))) == 0      # next day: fresh
+
+
+def test_recap_on_half_day_is_before_early_close(monkeypatch, tmp_path):
+    monkeypatch.setattr(scanner.alerts, "push", lambda *a, **k: None)
+    clock = FakeClock(dt.datetime(2026, 12, 24, 8, 25, tzinfo=CT))   # closes 12:00
+    s, ran = stubbed(clock, tmp_path)
+    s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep)
+    assert [t.strftime("%H:%M") for j, t in ran if j == "recap_job"] == ["11:30"]

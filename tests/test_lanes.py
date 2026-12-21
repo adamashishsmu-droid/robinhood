@@ -209,3 +209,26 @@ def test_daily_bars_keep_trading_date(monkeypatch):
     assert list(d.index.date) == [dt.date(2026, 12, 18), dt.date(2026, 12, 21)]
     prev, _ = (float(d["close"].iloc[0]), None)
     assert d[d.index.date < dt.date(2026, 12, 21)]["close"].iloc[-1] == 1.0
+
+
+
+def test_day_recap_content(tmp_path):
+    p = tmp_path / "positions.toml"
+    pos.add("AMAT", "hold", 15, 401.60, 0, 0, "2026-11-20", path=p)
+    pos.add("NVDA", "pullback", 10, 100, 95, 110, path=p)
+    pos.close("NVDA", path=p)
+    book = pos.load(p)
+    trades = pos.trades_on(dt.date.today(), path=p)
+    assert [a for a, _ in trades] == ["opened", "opened", "closed"]
+    al = [{"time": "2026-12-21T13:05:00", "title": "Big move: AMAT -5.1% (-0.8 ATR), check with Claude", "body": ""},
+          {"time": "2026-12-21T10:20:00", "title": "Check with Claude: SOXL scalp ~7/10", "body": ""},
+          {"time": "2026-12-21T14:21:00", "title": "Scanner test", "body": ""}]
+    title, body = monitor.day_recap(book, {"AMAT": 311.66}, {"AMAT": (328.26, 21.38)}, al, trades,
+                                    {"META"}, {"UPS"}, None, "evening check at 3:10")
+    # day change: (311.66 - 328.26) * 15 = -249.00
+    assert title == "Today's recap: 1 setup to check, 1 big move, day -$249.00"
+    assert "ALERTS TODAY (2)" in body and "Scanner test" not in body
+    assert body.index("10:20") < body.index("13:05")                 # oldest first
+    assert "Closed NVDA (pullback) 10 @ 100.00" in body
+    assert "open P&L -$1,349.10" in body                            # (311.66 - 401.60) * 15
+    assert "Checked today: META · Skipped: UPS" in body
