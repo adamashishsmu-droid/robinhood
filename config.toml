@@ -52,6 +52,12 @@ vwap_close_call_pct = 0.2        # within this of VWAP: ticket says confirm on F
 min_score = 8
 stricter_after = "13:00"         # after this, need 9/10
 
+# Intraday volume/VWAP source. Free keys from alpaca.markets go in local.toml:
+#   [alpaca]
+#   key_id = "..."
+#   secret_key = "..."
+# Without keys the scanner falls back to Yahoo and every scalp ticket says to confirm VWAP.
+
 # ---------- Swing lanes (daily bars) ----------
 [swing]
 # Liquid stocks the pullback / catalyst / earnings lanes look at. Add or remove freely.

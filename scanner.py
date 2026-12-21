@@ -25,6 +25,7 @@ import tomllib
 from pathlib import Path
 
 import alerts
+import alpaca
 import daily_jobs
 import data
 import indicators as ind
@@ -136,7 +137,16 @@ class Scanner:
                             "use the chat scan meanwhile.", tags="warning")
                 self.data_warned.add(now.date())
             return []
-        vwaps = one_minute_vwaps(list(side_of) + cfg["market"]["index_etfs"])
+        syms = list(side_of) + cfg["market"]["index_etfs"]
+        w0 = windows(now, cfg)
+        av = alpaca.vwap_and_volume(cfg, syms, w0["open"], now) if (alpaca.enabled(cfg) and w0) else {}
+        if av:
+            vwaps = {t: v["vwap"] for t, v in av.items()}
+            note = None
+        else:
+            vwaps = one_minute_vwaps(syms)
+            note = ("Data check: VWAP and volume are from Yahoo, which is unreliable. Confirm price is "
+                    "above VWAP and the 5-min volume on Fidelity before buying (add Alpaca keys to fix).")
         mkt, states = rules.market_state(bars, now, cfg, vwaps)
         vix, vix_chg = data.vix_change()
         risk_scale = 0.5 if vix_chg is not None and vix_chg > cfg["market"]["vix_spike_pct"] else 1.0
@@ -152,7 +162,8 @@ class Scanner:
         for t, side in side_of.items():
             if t not in bars:
                 continue
-            r = rules.chart_checks(t, side, bars[t], now, cfg, vwaps.get(t))
+            r = rules.chart_checks(t, side, bars[t], now, cfg, vwaps.get(t),
+                                   av.get(t, {}).get("bar_volume"), note)
             if r.musts_pass:  # only spend a quote request on chart passes
                 bid, ask, _ = data.get_quote(t)
                 rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale)
@@ -345,17 +356,29 @@ def print_positions(s, now):
     for p in book["position"]:
         px = prices.get(p["ticker"])
         pnl = f"${(px - p['entry']) * p['shares']:+,.2f}" if px else "?"
-        print(f"{p['ticker']:5s} {p['lane']:9s} {p['shares']} @ {p['entry']:.2f}  now {px or '?'}  P&L {pnl}  "
+        now_s = f"{px:.2f}" if px else "?"
+        print(f"{p['ticker']:5s} {p['lane']:9s} {p['shares']} @ {p['entry']:.2f}  now {now_s}  P&L {pnl}  "
               f"stop {p['stop']:.2f} target {p['target']:.2f} opened {p['opened']}")
     for w in book["watch"]:
         lvl = f"above {w['above']}" if "above" in w else f"below {w['below']}"
-        print(f"watch {w['ticker']} {lvl} (now {prices.get(w['ticker'], '?')}) {w.get('note', '')}")
+        wp = prices.get(w["ticker"])
+        print(f"watch {w['ticker']} {lvl} (now {f'{wp:.2f}' if wp else '?'}) {w.get('note', '')}")
     print(f"Open swing risk lanes 2+4: ${pos.swing_risk(book):,.2f} of ${s.cfg['pullback']['combined_risk_cap']:,.0f}")
 
 
-def vwap_check(tickers):
+def vwap_check(tickers, cfg):
     b5 = data.get_bars(tickers)
     v1 = one_minute_vwaps(tickers)
+    now = dt.datetime.now(CT)
+    w = windows(now, cfg)
+    if alpaca.enabled(cfg) and w:
+        av = alpaca.vwap_and_volume(cfg, tickers, w["open"], min(now, w["close"]))
+        for t in tickers:
+            a = av.get(t)
+            print(f"{t}: Alpaca VWAP {a['vwap']:.3f}, last 5-min bar ~{a['bar_volume']:,.0f} sh "
+                  f"(IEX x{a['scale']:.0f})" if a else f"{t}: Alpaca returned nothing")
+    else:
+        print("Alpaca keys not set: showing Yahoo only (volume/VWAP unreliable).")
     for t in tickers:
         b = b5.get(t)
         if b is None:
@@ -423,7 +446,7 @@ def main():
             pos.remove_watch(args.unwatch)
             print(f"Stopped watching {args.unwatch.upper()}.")
         elif args.check:
-            vwap_check([t.upper() for t in args.check])
+            vwap_check([t.upper() for t in args.check], cfg)
         else:
             s.run_forever()
     except ValueError as e:

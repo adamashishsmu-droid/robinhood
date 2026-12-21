@@ -55,7 +55,7 @@ def market_state(bars_by_ticker, now, cfg, vwaps=None):
     return "mixed", states
 
 
-def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None):
+def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_note=None):
     """Everything that needs only bars (no quote). Returns a Result.
 
     vwap_1m: VWAP from 1-minute bars when available (closer to Robinhood/Fidelity
@@ -77,8 +77,10 @@ def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None):
     hist = ind.macd(done["close"])["hist"].iloc[-3:].tolist()
     atr = float(ind.atr(done, 14).iloc[-1])
     last = done.iloc[-1]
-    bar_vol = float(last["volume"])
+    bar_vol = float(last["volume"]) if bar_vol is None else float(bar_vol)
     bar_dollars = bar_vol * float(last["close"])
+    if data_note:
+        r.warnings.append(data_note)
     avg_vol = float(done["volume"].iloc[-21:-1].mean())
     relvol = bar_vol / avg_vol if avg_vol else 0.0
     r.stats = dict(vwap=vwap, ema9=e9, ema20=e20, adx=adx, rsi=rsi, macd_hist=hist,
@@ -129,7 +131,7 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0):
     entry = round(ask + s["entry_cushion"], 2)
     swing_stop = st["recent_low"] - 0.01
     atr_stop = entry - st["atr"]
-    stop = math.floor(min(swing_stop, atr_stop) * 100) / 100
+    stop = math.floor(round(min(swing_stop, atr_stop) * 100, 6)) / 100
     target = round(entry * (1 + s["target_pct"] / 100), 2)
     risk_ps = entry - stop
     risk_cap = s["max_risk"] * risk_scale

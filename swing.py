@@ -101,11 +101,11 @@ def pullback_checks(ticker, d: pd.DataFrame, cfg, earnings_date=None, market_ok=
     hi_idx = len(d) - 21 + hi_pos
     since_high = d.iloc[hi_idx:-1] if hi_idx < len(d) - 1 else d.iloc[-2:-1]
     pull_low = float(min(since_high["low"].min(), d["low"].iloc[-1]))
-    adv = d.iloc[max(0, hi_idx - 20):hi_idx + 1]
+    adv = d.iloc[max(0, hi_idx - 60):hi_idx + 1]      # the whole leg up (about 3 months)
     adv_low = float(adv["low"].min())
 
     entry = round(price + p["entry_cushion"], 2)
-    stop = float(np.floor(min(pull_low - 0.01, entry - p["stop_atr_min"] * s["atr"]) * 100) / 100)
+    stop = float(np.floor(round(min(pull_low - 0.01, entry - p["stop_atr_min"] * s["atr"]) * 100, 6)) / 100)
     risk_ps = entry - stop
     reward_r = (swing_high - entry) / risk_ps if risk_ps > 0 else 0
     r.musts.append(("Room to T1", reward_r >= p["min_r_to_t1"],
