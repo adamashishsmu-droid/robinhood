@@ -89,6 +89,14 @@ LANE is one of: scalp, catalyst, earnings, pullback, hold. For a holding with no
 use 0 for both. When you move a stop to breakeven, --close the position and --add it again with
 the new stop; the +1R alert prints the exact commands.
 
+### Skipping a stock you passed on
+
+```
+python3 scanner.py --skip UPS        # no UPS alerts for 7 days
+python3 scanner.py --skip UPS 14     # or pick the number of days
+python3 scanner.py --unskip UPS      # bring it back early
+```
+
 ## Run any job by hand
 
 ```
