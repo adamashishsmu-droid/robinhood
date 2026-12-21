@@ -501,6 +501,30 @@ def status(s, now):
                       f"(alerts at +/-{', '.join(str(x) for x in cfg.get('moves', {}).get('atr_steps', [1, 2, 3]))})")
     except Exception as e:
         print(f"!! Market data failed: {e}")
+    d = cfg.get("dashboard", {})
+    if not d.get("token"):
+        print("-- Dashboard: not set up (bash install_dashboard.sh)")
+    else:
+        import urllib.request
+        port = d.get("port", 8765)
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Cookie": f"k={d['token']}"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20) as r:
+                up = r.status == 200
+        except Exception:
+            up = False
+        print(ok(up) + "Dashboard: " + ("answering on this Mac" if up else
+              "NOT answering: launchctl kickstart -k gui/$(id -u)/com.tradingdesk.dashboard"))
+        print(ok(bool(d.get("url"))) + "Phone address: " + (
+            d["url"] + " (via Tailscale)" if d.get("url") else
+            "not set: open Tailscale, sign in, then python3 dashboard.py --setup"))
+        if d.get("url") and platform.system() == "Darwin":
+            ts = subprocess.run(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status"],
+                                capture_output=True, text=True)
+            print(ok(ts.returncode == 0) + "Tailscale on this Mac: " + (
+                "connected" if ts.returncode == 0 else "not connected: open the Tailscale app and sign in"))
+        print(ok(True) + "Notifications open the dashboard when tapped" if d.get("url") else
+              "-- Notifications don't link to the dashboard yet (needs the phone address)")
     logf = HERE / "logs" / "scanner.log"
     if logf.exists():
         last = logf.read_text(errors="replace").rstrip().splitlines()[-1:]
@@ -586,7 +610,8 @@ def main():
     now = dt.datetime.now(CT)
     try:
         if args.test_alert:
-            alerts.push(cfg, "Scanner test", "If you see this, phone alerts work.")
+            alerts.push(cfg, "Scanner test", "If you see this, phone alerts work. Tap it: the dashboard should open.")
+            print("Test alert sent. Check your iPhone, then tap the notification.")
         elif args.status:
             status(s, now)
         elif args.once:
