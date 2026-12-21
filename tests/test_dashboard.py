@@ -89,3 +89,10 @@ def test_push_adds_click_link(monkeypatch, tmp_path):
     assert sent["Click"] == "http://m:8765?k=abc"
     assert sent["Actions"].startswith("http, Mark all checked")
     assert alerts.today_alerts(tmp_path / "a.jsonl")[0]["title"] == "Hi"
+
+
+def test_rules_section(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    _, _, body = app.handle("GET", "/", {}, {}, {"k": "secret-key"})
+    assert "Lane rules" in body and "Lane 4: Pullback swing" in body
+    assert "<span class='tag must'>MUST</span> 20 SMA above a rising 50 SMA." in body

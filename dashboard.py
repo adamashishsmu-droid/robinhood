@@ -131,6 +131,35 @@ class Market:
             return dict(self.prices), dict(self.refs)
 
 
+def rules_html(path=None):
+    """RULES.md as one tap-to-open card per section."""
+    e = html.escape
+    try:
+        text = Path(path or HERE / "RULES.md").read_text()
+    except OSError:
+        return "<p class=muted>RULES.md is missing.</p>"
+    intro, sections, cur = [], [], None
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            cur = [ln[3:].strip(), []]
+            sections.append(cur)
+        elif ln.startswith("- ") and cur:
+            cur[1].append(ln[2:].strip())
+        elif ln.strip() and not ln.startswith("# ") and cur is None:
+            intro.append(ln.strip())
+
+    def item(t):
+        m = re.match(r"(MUST|GRADE|Trade|Timing):\s*(.*)", t)
+        if m:
+            return f"<li><span class='tag {m.group(1).lower()}'>{e(m.group(1))}</span> {e(m.group(2))}</li>"
+        return f"<li>{e(t)}</li>"
+    out = [f"<p class=muted>{e(' '.join(intro))}</p>"] if intro else []
+    for title, items in sections:
+        out.append(f"<details class=card><summary><b>{e(title)}</b></summary><ul class=rules>"
+                   + "".join(item(i) for i in items) + "</ul></details>")
+    return "".join(out)
+
+
 # ---------- the app (no sockets here, so tests can call it directly) ----------
 class App:
     def __init__(self, cfg, market=None, positions_path=None, today_fn=None):
@@ -329,6 +358,10 @@ summary{{cursor:pointer}} .dot{{display:inline-block;width:9px;height:9px;border
 button,input,select{{font:inherit;color:inherit}} button{{background:var(--accent);color:var(--on-accent);border:0;border-radius:8px;padding:8px 12px}}
 button.small{{padding:5px 10px;font-size:13px}} input,select{{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;min-width:0}}
 form.inline{{display:inline}} .grid{{display:grid;grid-template-columns:1fr 1fr;gap:8px}} .grid input,.grid select{{width:100%}}
+ul.rules{{margin:8px 0 0;padding-left:18px}} ul.rules li{{margin:4px 0}}
+.tag{{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.04em;border-radius:4px;padding:1px 5px;
+border:1px solid var(--line);color:var(--muted)}} .tag.must{{color:var(--down);border-color:var(--down)}}
+.tag.grade{{color:var(--accent);border-color:var(--accent)}}
 .chip{{display:inline-flex;align-items:center;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:2px 4px 2px 10px;margin:2px}}
 .chip button{{background:none;color:var(--muted);padding:2px 6px}} .flash{{background:var(--accent);color:var(--on-accent);border-radius:8px;padding:8px 12px;margin:8px 0}}
 </style></head><body><main>
@@ -343,6 +376,8 @@ form.inline{{display:inline}} .grid{{display:grid;grid-template-columns:1fr 1fr;
 {alerts_html}
 <h2>Morning list</h2>
 <div class=card>{morning_html}</div>
+<h2>Lane rules</h2>
+{rules_html()}
 <h2>Checked today</h2>
 <div class=card><div class=muted>{ck or 'none'}</div>
 <form method=post action=/api/checked class=row style=margin-top:8px><input type=hidden name=from value=page>

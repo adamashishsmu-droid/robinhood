@@ -1,0 +1,67 @@
+# Lane rules
+
+MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every trade needs 8/10.
+
+## Market check (every lane, first)
+- SPY and QQQ above VWAP and their 9 EMA (5-min) = risk-on. Both below = longs graded down 1.
+- VIX up more than 8% on the day = half size.
+- No new entries in the 15 min before a scheduled release (CPI, jobs, Fed).
+
+## Lane 1: Scalp (day trade, 5-min bars)
+- MUST: price above VWAP and no more than 5% above it.
+- MUST: 9 EMA above 20 EMA, price above both.
+- MUST: ADX(14) at least 20.
+- MUST: spread at most 0.05% or 1 cent; 5-min bar at least 100k shares or $3M.
+- GRADE: RSI 50-72.
+- GRADE: relative volume at least 1.2x.
+- GRADE: MACD histogram positive and not shrinking for 3 bars.
+- GRADE: stop at least 1 ATR under a higher low; target no more than 3 ATR away.
+- Trade: risk up to $50, target +1.2%, buy at ask + 5 cents, margin, OCO within 60 seconds.
+- Timing: no entries in the first 15 min; after 1:00 CT needs 9/10; flat by 2:25.
+
+## Lane 2: Catalyst swing (about 1 week)
+- MUST: a named catalyst within about a week, and no earnings before the exit.
+- MUST: above the 20 and 50 daily SMA, with the 20 above the 50.
+- MUST: daily ADX at least 20.
+- GRADE: RSI 50-70.
+- GRADE: entry within 1 ATR of support, not after a 3+ day run.
+- GRADE: OBV rising over 10 days.
+- GRADE: neutral-to-positive news.
+- GRADE: stronger than QQQ over 5 and 20 days.
+- Trade: about $300 risk, stop about 1 daily ATR, GTC OCO, 7-day time stop.
+
+## Lane 3: Earnings swing (held through a report)
+- MUST: implied move from the at-the-money straddle; size so a gap of 1.5x that move is about $300.
+- MUST: check the last 4-8 earnings reactions against the implied move.
+- GRADE: not up more than 15% in the 10 days before the report (sell-the-news risk).
+- GRADE: RSI not above 75.
+- GRADE: analyst and estimate trend, news, how peers reacted.
+- GRADE: put/call ratio.
+- Trade: buy on report day, GTC OCO with stop at fill x 0.88 and target at fill x 1.15. A stop can't protect against an overnight gap.
+
+## Lane 4: Pullback swing (1-3 weeks)
+- MUST: 20 SMA above a rising 50 SMA.
+- MUST: within 3% of the 20 SMA (or touched it in the last 3 sessions) and above the 50.
+- MUST: ADX at least 20.
+- MUST: trading above the prior day's high (turned back up).
+- MUST: no earnings in about 15 trading days.
+- MUST: at least 1M shares a day, price at least $10, at least 1.5R to the first target.
+- GRADE: RSI 40-55 and rising.
+- GRADE: lighter volume on the pullback.
+- GRADE: pullback no more than 50% of the prior advance.
+- GRADE: stop 1-1.5 ATR under the pullback low.
+- GRADE: SPY and QQQ above their 20-day SMAs, and VIX below 20.
+- GRADE: sector holding up.
+- Trade: $300 risk, first target at the prior swing high, breakeven stop at +1R.
+- Exit on a daily close below the 50 SMA; 15-trading-day time stop; one at a time.
+
+## Across all lanes
+- Plain stop orders only (stop market), never stop-limit.
+- Lanes 2 + 4 together: no more than $600 open risk.
+- Never the same stock in two lanes.
+- You place every order yourself on Fidelity. Check with Claude before buying.
+
+## Big-move alerts (not a lane)
+- Fire on what you hold at plus or minus 1, 2 or 3 daily ATRs from yesterday's close.
+- One "rally fading" alert if a 1+ ATR rally gives back half.
+- No 8/10 grading: they tell you to come check it with Claude.
