@@ -16,6 +16,7 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --checked DIS CSCO   morning-list names Claude already checked (hidden 5 days)
   python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
   python3 scanner.py --test-alert
+  python3 scanner.py --status        is everything running? (paste the output to Claude)
   python3 scanner.py --until-evening   run today, stop after the 3:10 evening check
 """
 import argparse
@@ -158,6 +159,7 @@ class Scanner:
         self.data_warned = set()    # dates the no-data warning went out
         self.done = DoneToday(done_path or HERE / "logs" / "done_today.txt")   # (date, job) pairs already run today
         self.monitor_sent = {}      # date -> set of monitor alert keys
+        self.move_cache = {}        # date -> ({ticker: (prev_close, atr)}, {ticker: peak ATR move})
         self.log_path = HERE / "logs" / "scan_log.csv"
         self.log_path.parent.mkdir(exist_ok=True)
 
@@ -367,10 +369,18 @@ class Scanner:
         prices = data.get_last_prices(tickers)
         sent = self.monitor_sent.setdefault(now.date(), set()) if push else set()
         fresh = monitor.intraday_alerts(book, prices, self.cfg, sent)
-        for _, title, body in fresh:
+        held = sorted(pos.held_tickers(book))
+        refs, peaks = self.move_cache.get(now.date(), ({}, {}))
+        if held and not set(held) <= set(refs):
+            refs = monitor.move_refs(data.get_daily(held, period="3mo"), now.date())
+            self.move_cache = {now.date(): (refs, peaks)}
+        fresh += monitor.move_alerts(book, prices, refs, self.cfg, sent, peaks)
+        for key, title, body in fresh:
             log.info("MONITOR %s: %s", title, body)
             if push:
-                alerts.push(self.cfg, title, body, tags="eyes")
+                big = key.startswith("move:")
+                alerts.push(self.cfg, title, body, priority="high" if big else "default",
+                            tags="rocket" if key.endswith((":up:1", ":up:2", ":up:3")) else "eyes")
         return prices
 
     def evening_job(self, now, push=True):
@@ -422,6 +432,66 @@ def acquire_lock(path=None):
     f.write(str(os.getpid()))
     f.flush()
     return f, None
+
+
+def status(s, now):
+    """One-screen health check: is it set up, running, scheduled, and getting data?"""
+    import platform
+    cfg = s.cfg
+    ok = lambda b: "OK " if b else "!! "
+    print(f"Scanner status at {now:%a %b %d %I:%M %p} CT\n")
+    topic = cfg["alerts"]["ntfy_topic"]
+    print(ok("CHANGE-ME" not in topic) + f"Phone alerts: topic {'set' if 'CHANGE-ME' not in topic else 'NOT set (local.toml)'}"
+          f", mode {cfg['alerts'].get('mode', 'heads_up')}")
+    lock, other = acquire_lock()
+    if lock:
+        lock.close()
+        print("!! Scanner is NOT running right now")
+    else:
+        print(f"OK Scanner is running (pid {other})")
+    plist = Path.home() / "Library/LaunchAgents/com.tradingdesk.scanner.plist"
+    if platform.system() == "Darwin":
+        loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/com.tradingdesk.scanner"],
+                                capture_output=True).returncode == 0
+        print(ok(plist.exists() and loaded) + "Auto-start: " + (
+            "on (Mon-Fri 8:25 CT)" if plist.exists() and loaded else
+            "plist exists but not loaded: run bash install_autostart.sh again" if plist.exists() else
+            "off (bash install_autostart.sh turns it on)"))
+        print(ok(str(HERE.resolve()).startswith(str(Path.home() / "Desktop")) is False) +
+              f"Folder: {HERE.resolve()}")
+    w = windows(now, cfg)
+    if not w:
+        print("-- Market closed today")
+    else:
+        ev = w["close"] + dt.timedelta(minutes=cfg["swing"]["evening_check_minutes_after_close"])
+        print(f"-- Today: morning lists {clock(hm(cfg['swing']['morning_list']))}, pullback scans "
+              f"{', '.join(clock(hm(t)) for t in cfg['pullback']['scan_times'])}, scalps "
+              f"{clock(w['first_entry'])}-{clock(w['last_entry'])}, flat by {clock(w['flat'])}, "
+              f"evening check {clock(ev)}")
+    done = sorted(j for d, j in s.done if d == now.date())
+    print("-- Already sent today: " + (", ".join(done) or "nothing yet"))
+    book = pos.load()
+    held = sorted(pos.held_tickers(book))
+    print("-- Positions watched for big moves: " + (", ".join(held) or "none (add with --add)"))
+    sk, ch = pos.skipped(book, now.date()), pos.checked(book, now.date())
+    print("-- Skipped: " + (", ".join(sorted(sk)) or "none") + " | Checked (hidden from morning list): "
+          + (", ".join(sorted(ch)) or "none"))
+    try:
+        px = data.get_last_prices(held + ["SPY"])
+        got = [t for t in held + ["SPY"] if t in px]
+        print(ok(len(got) == len(held) + 1) + "Market data: " + ", ".join(f"{t} {px[t]:.2f}" for t in got))
+        refs = monitor.move_refs(data.get_daily(held, period="3mo"), now.date()) if held else {}
+        for t in held:
+            if t in refs and t in px:
+                prev, atr = refs[t]
+                print(f"     {t}: {(px[t] / prev - 1) * 100:+.1f}% today, {(px[t] - prev) / atr:+.1f} ATR "
+                      f"(alerts at +/-{', '.join(str(x) for x in cfg.get('moves', {}).get('atr_steps', [1, 2, 3]))})")
+    except Exception as e:
+        print(f"!! Market data failed: {e}")
+    logf = HERE / "logs" / "scanner.log"
+    if logf.exists():
+        last = logf.read_text(errors="replace").rstrip().splitlines()[-1:]
+        print("-- Last log line: " + (last[0][:120] if last else "(empty)"))
 
 
 def print_positions(s, now):
@@ -487,6 +557,7 @@ def main():
     ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
     ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
     ap.add_argument("--test-alert", action="store_true", help="send a test push")
+    ap.add_argument("--status", action="store_true", help="health check: running, auto-start, data, positions")
     ap.add_argument("--until-evening", action="store_true",
                     help="run all day but exit after the evening check (and at once on closed days); used by auto-start")
     args = ap.parse_args()
@@ -503,6 +574,8 @@ def main():
     try:
         if args.test_alert:
             alerts.push(cfg, "Scanner test", "If you see this, phone alerts work.")
+        elif args.status:
+            status(s, now)
         elif args.once:
             s.scan(now, push=False)
         elif args.pullback:

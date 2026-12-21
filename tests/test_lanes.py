@@ -168,3 +168,32 @@ def test_checked_names_hidden_from_morning_list(tmp_path):
     assert pos.checked(book, dt.date(2026, 12, 27)) == set()
     pos.remove_checked(path=p)
     assert pos.checked(pos.load(p), TODAY) == set()
+
+
+# ---------- big-move alerts on held positions ----------
+def _book():
+    return {"position": [{"ticker": "AMAT", "lane": "hold", "shares": 15, "entry": 401.60,
+                          "stop": 0.0, "target": 0.0, "opened": "2026-12-01"}], "watch": []}
+
+
+def test_move_alert_levels_fire_once_and_skip_jumped_levels():
+    refs = {"AMAT": (300.0, 10.0)}
+    sent, peaks = set(), {}
+    assert monitor.move_alerts(_book(), {"AMAT": 305.0}, refs, CFG, sent, peaks) == []
+    a = monitor.move_alerts(_book(), {"AMAT": 321.0}, refs, CFG, sent, peaks)   # +2.1 ATR, jumps past 1
+    assert [k for k, _, _ in a] == ["move:AMAT:up:2"]
+    assert "+7.0%" in a[0][1] and "P&L $-1,209.00" in a[0][2]
+    assert monitor.move_alerts(_book(), {"AMAT": 312.0}, refs, CFG, sent, peaks) == []  # +1.2: level 1 already covered
+    f = monitor.move_alerts(_book(), {"AMAT": 309.0}, refs, CFG, sent, peaks)   # gave back > half of 2.1
+    assert [k for k, _, _ in f] == ["move:AMAT:fade"]
+    d = monitor.move_alerts(_book(), {"AMAT": 289.0}, refs, CFG, sent, peaks)
+    assert [k for k, _, _ in d] == ["move:AMAT:down:1"]
+
+
+def test_move_refs_ignore_todays_bar():
+    idx = pd.date_range("2026-11-20", periods=22, freq="B", tz=scanner.CT)
+    d = pd.DataFrame({"open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 1e6}, index=idx)
+    d.iloc[-1, d.columns.get_loc("close")] = 150.0
+    today = idx[-1].date()
+    prev, atr = monitor.move_refs({"X": d}, today)["X"]
+    assert prev == 100.0 and abs(atr - 4.0) < 1e-6

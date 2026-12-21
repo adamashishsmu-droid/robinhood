@@ -114,6 +114,14 @@ days_ahead = 7
 near_stop_pct = 1.0
 near_target_pct = 1.0
 
+[moves]
+# Big-move alerts on everything you hold (positions.toml), every 5 min during market hours.
+# A level is a multiple of the stock's normal daily range (14-day ATR) away from
+# yesterday's close, so a 3% day on BAC counts like a 6% day on WDC.
+enabled = true
+atr_steps = [1, 2, 3]
+fade_fraction = 0.5      # after a 1+ ATR rally, warn once if it gives back half
+
 [claude]
 # Optional: when a ticket fires, ask Claude Code (on your subscription, no API bill)
 # to check news/catalysts and reply TAKE or SKIP, and to look for catalysts on the

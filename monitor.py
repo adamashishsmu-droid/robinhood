@@ -1,7 +1,8 @@
 """Position monitor. Never sells anything: it pushes what to do and you do it on Fidelity.
 
 Intraday (every 5 min): near stop, near target, +1R (move stop to breakeven on
-catalyst/pullback swings), price watches.
+catalyst/pullback swings), price watches, and big moves in anything you hold
+(1/2/3 daily ATRs from yesterday's close, plus a warning when a rally fades).
 Evening (after the close): pullback exit on a daily close below the 50 SMA, 15-day
 time stop, and an open P&L summary.
 """
@@ -42,6 +43,70 @@ def intraday_alerts(data, prices, cfg, already: set):
             out.append((f"watch:{t}:above", f"{t} above {w['above']}", f"{t} {px:.2f}. {w.get('note', '')}"))
         if "below" in w and px <= w["below"]:
             out.append((f"watch:{t}:below", f"{t} below {w['below']}", f"{t} {px:.2f}. {w.get('note', '')}"))
+    fresh = [a for a in out if a[0] not in already]
+    already.update(a[0] for a in fresh)
+    return fresh
+
+
+def move_refs(daily, today):
+    """{ticker: (prev_close, atr14)} from daily bars, ignoring today's partial bar."""
+    import indicators as ind
+    out = {}
+    for t, d in daily.items():
+        d = d[d.index.date < today]
+        if len(d) < 15:
+            continue
+        out[t] = (float(d["close"].iloc[-1]), float(ind.atr(d, 14).iloc[-1]))
+    return out
+
+
+def move_alerts(data, prices, refs, cfg, already: set, peaks: dict):
+    """Big-move alerts for held positions. Fires once per level per day, only the
+    highest new level when it jumps. `peaks` keeps each ticker's best move today
+    so a rally that gives back `fade_fraction` of it gets one warning."""
+    mv = cfg.get("moves", {})
+    if not mv.get("enabled", True):
+        return []
+    steps = sorted(mv.get("atr_steps", [1, 2, 3]))
+    fade = mv.get("fade_fraction", 0.5)
+    out = []
+    seen = set()
+    for p in data["position"]:
+        t = p["ticker"]
+        if t in seen or t not in refs or prices.get(t) is None:
+            continue
+        seen.add(t)
+        shares = sum(q["shares"] for q in data["position"] if q["ticker"] == t)
+        cost = sum(q["shares"] * q["entry"] for q in data["position"] if q["ticker"] == t)
+        prev, atr = refs[t]
+        if atr <= 0:
+            continue
+        px = prices[t]
+        n = (px - prev) / atr
+        pct = (px / prev - 1) * 100
+        pnl = px * shares - cost
+        mine = f"Your {shares} @ {cost / shares:.2f}: P&L ${pnl:+,.2f}."
+        hit = [s for s in steps if abs(n) >= s]
+        if hit:
+            lvl = hit[-1]
+            side = "up" if n > 0 else "down"
+            key = f"move:{t}:{side}:{lvl}"
+            if key not in already:
+                # mark lower levels too so they don't fire after a jump
+                already.update(f"move:{t}:{side}:{s}" for s in hit if s < lvl)
+                word = "rallying" if n > 0 else "dropping"
+                out.append((key, f"Big move: {t} {pct:+.1f}% ({n:+.1f} ATR), check with Claude",
+                            f"{t} {px:.2f} is {word}: {pct:+.1f}% from yesterday's close {prev:.2f}, "
+                            f"{abs(n):.1f}x its normal daily range (ATR {atr:.2f}). {mine}\n"
+                            f"send: \"check {t} move\""))
+        best = max(peaks.get(t, 0.0), n)
+        peaks[t] = best
+        if best >= steps[0] and n <= best * (1 - fade):
+            key = f"move:{t}:fade"
+            if key not in already:
+                out.append((key, f"{t} rally fading ({pct:+.1f}% now), check with Claude",
+                            f"{t} was up {best:.1f} ATR today, now {n:+.1f} ATR at {px:.2f} "
+                            f"({pct:+.1f}%). {mine}\nsend: \"check {t} move\""))
     fresh = [a for a in out if a[0] not in already]
     already.update(a[0] for a in fresh)
     return fresh

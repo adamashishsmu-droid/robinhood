@@ -109,6 +109,23 @@ Those names stay out of the morning push for 5 days (`--days 10` for longer). If
 qualifies, the morning push doesn't go out at all. `--unchecked` clears the list. Restarting the
 scanner no longer re-sends anything it already sent today.
 
+### Big-move alerts on what you hold
+
+Every 5 minutes during market hours it checks each stock in positions.toml against
+yesterday's close. When one moves 1, 2 or 3 times its normal daily range (14-day ATR), up or
+down, you get a push: "Big move: AMAT +5.8% (2.0 ATR), check with Claude". Send Claude
+`check AMAT move`. If a 1+ ATR rally gives back half, you get one "rally fading" push.
+Each level fires once a day. Change the levels in config.toml under [moves].
+
+### Health check
+
+```
+python3 scanner.py --status
+```
+
+Shows whether it's running, auto-start, today's schedule, what was sent, live prices and how far
+each holding has moved. Paste the output to Claude if anything looks off.
+
 ## Run any job by hand
 
 ```
