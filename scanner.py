@@ -456,12 +456,16 @@ def status(s, now):
     topic = cfg["alerts"]["ntfy_topic"]
     print(ok("CHANGE-ME" not in topic) + f"Phone alerts: topic {'set' if 'CHANGE-ME' not in topic else 'NOT set (local.toml)'}"
           f", mode {cfg['alerts'].get('mode', 'heads_up')}")
-    lock, other = acquire_lock()
-    if lock:
-        lock.close()
-        print("!! Scanner is NOT running right now")
+    import dashboard
+    pid = dashboard.scanner_running()     # reads the pid; never touches the lock
+    if pid:
+        print(f"OK Scanner is running (pid {pid})")
+    elif w_today := windows(now, cfg):
+        ev = w_today["close"] + dt.timedelta(minutes=cfg["swing"]["evening_check_minutes_after_close"])
+        print("!! Scanner is NOT running right now" if now < ev else
+              "-- Scanner stopped for the day (normal after the evening check)")
     else:
-        print(f"OK Scanner is running (pid {other})")
+        print("-- Scanner not running (market closed today)")
     plist = Path.home() / "Library/LaunchAgents/com.tradingdesk.scanner.plist"
     if platform.system() == "Darwin":
         loaded = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/com.tradingdesk.scanner"],
