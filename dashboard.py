@@ -130,6 +130,16 @@ class Market:
                 log.warning("market data failed: %s", e)
             return dict(self.prices), dict(self.refs)
 
+    def vix(self):
+        import data
+        if time.time() - getattr(self, "_vix_at", 0) > 300:
+            try:
+                self._vix = data.vix_change()
+            except Exception:
+                self._vix = (None, None)
+            self._vix_at = time.time()
+        return self._vix
+
 
 def rules_html(path=None):
     """RULES.md as one tap-to-open card per section."""
@@ -261,158 +271,235 @@ class App:
         book = pos.load(self.ppath)
         held = sorted(pos.held_tickers(book))
         watch = [w["ticker"] for w in book["watch"]]
-        prices, refs = self.market.get(held + watch + ["SPY"], today)
+        prices, refs = self.market.get(held + watch + ["SPY", "QQQ"], today)
+        vix = getattr(self.market, "vix", lambda: (None, None))()
 
+        # ---------- header ----------
         pid = scanner_running()
         w = scanner.windows(now, self.cfg)
-        if w:
-            ev = w["close"] + dt.timedelta(minutes=self.cfg["swing"]["evening_check_minutes_after_close"])
-            session = (f"Market {scanner.clock(w['open'])}-{scanner.clock(w['close'])} CT · scalps "
-                       f"{scanner.clock(w['first_entry'])}-{scanner.clock(w['last_entry'])} · evening check "
-                       f"{scanner.clock(ev)}")
+        ev = (w["close"] + dt.timedelta(minutes=self.cfg["swing"]["evening_check_minutes_after_close"])) if w else None
+        if w and w["open"] <= now < w["close"]:
+            mkt = f"<span class='pill live'><i></i>Market open · closes {scanner.clock(w['close'])}</span>"
+        elif w and now < w["open"]:
+            mkt = f"<span class=pill>Opens {scanner.clock(w['open'])} CT</span>"
         else:
-            session = "Market closed today"
-        last = last_log_line()
-        status = (f"<span class='dot ok'></span>Scanner running" if pid else
-                  "<span class='dot off'></span>Scanner not running" +
-                  (" (it starts 8:25 CT on trading days)" if w else ""))
+            mkt = "<span class=pill>Market closed</span>"
+        if pid:
+            scn = "<span class='pill ok'><i></i>Scanner running</span>"
+        elif w and ev and now < ev:
+            scn = "<span class='pill bad'><i></i>Scanner stopped</span>"
+        else:
+            scn = "<span class=pill>Scanner off · starts 8:25 CT</span>" if not w or now >= ev else ""
 
-        # positions
-        rows, total = [], 0.0
+        # ---------- positions ----------
+        cards, total, day_total = [], 0.0, 0.0
         for p in book["position"]:
-            t = p["ticker"]
-            px = prices.get(t)
+            t, px = p["ticker"], prices.get(p["ticker"])
             pnl = (px - p["entry"]) * p["shares"] if px else None
             total += pnl or 0
-            mv = ""
+            lane = p["lane"]
+            pct_entry = f" ({(px / p['entry'] - 1) * 100:+.1f}%)" if px else ""
+            # today's move gauge (-3..+3 ATR)
+            gauge = ""
             if px and t in refs:
                 prev, atr = refs[t]
-                mv = f"{(px / prev - 1) * 100:+.1f}% · {(px - prev) / atr:+.1f} ATR"
+                n = (px - prev) / atr
+                day_total += (px - prev) * p["shares"]
+                pos_pct = 50 + max(-3.0, min(3.0, n)) / 3 * 50
+                cls = "up" if n >= 0 else "down"
+                gauge = f"""<div class=meter title="Alerts fire at ±1, 2, 3 ATR from yesterday's close">
+  <div class=meter-track>{''.join(f"<span class=tick style='left:{50 + k / 3 * 50:.1f}%'></span>" for k in (-2, -1, 1, 2))}
+    <span class=mid></span><span class='needle {cls}' style='left:{pos_pct:.1f}%'></span></div>
+  <div class=meter-label><span>Today</span><b class={cls}>{(px / prev - 1) * 100:+.1f}% · {n:+.1f} ATR</b></div></div>"""
+            # stop -> target bar
+            bracket = ""
+            if px and p["stop"] > 0 and p["target"] > p["stop"]:
+                lo, hi = p["stop"], p["target"]
+                at = lambda v: max(0.0, min(100.0, (v - lo) / (hi - lo) * 100))
+                bracket = f"""<div class=bracket>
+  <div class=bracket-track><span class=fill style='width:{at(px):.1f}%'></span>
+    <span class=entry style='left:{at(p["entry"]):.1f}%'></span><span class=now style='left:{at(px):.1f}%'></span></div>
+  <div class=bracket-labels><span>stop {lo:.2f}</span><span>entry {p['entry']:.2f}</span><span>target {hi:.2f}</span></div></div>"""
+            opened = str(p["opened"])
+            try:
+                held_days = (today - dt.date.fromisoformat(opened)).days
+                opened = f"opened {dt.date.fromisoformat(opened):%b %d} · {held_days}d"
+            except ValueError:
+                opened = f"opened {opened}"
             cls = "" if pnl is None else ("up" if pnl >= 0 else "down")
-            stops = (f"stop {p['stop']:.2f} · target {p['target']:.2f}" if p["stop"] or p["target"]
-                     else "no stop/target")
-            rows.append(f"""
-<div class=card>
-  <div class=row><b>{e(t)}</b><span class=muted>{e(p['lane'])}</span>
-    <span class='big {cls}'>{'' if pnl is None else money(pnl)}</span></div>
-  <div class=row><span>{p['shares']} @ {p['entry']:.2f} → {f'{px:.2f}' if px else '?'}</span>
-    <span class=muted>{e(mv)}</span></div>
-  <div class=row><span class=muted>{e(stops)} · opened {e(str(p['opened']))}</span>
-    <form method=post action=/api/close onsubmit="return confirm('Close {e(t)}? Only do this after you sold it on Fidelity.')">
+            cards.append(f"""
+<article class='card pos lane-{e(lane)}'>
+  <div class=pos-head>
+    <div><div class=sym>{e(t)}</div><span class='chip lane-{e(lane)}'>{e(lane)}</span></div>
+    <div class=right><div class='pnl {cls}'>{'—' if pnl is None else money(pnl)}</div>
+      <div class=sub>{p['shares']} sh @ {p['entry']:.2f} → <b>{f'{px:.2f}' if px else '?'}</b>{pct_entry}</div></div>
+  </div>
+  {gauge}{bracket}
+  <div class=pos-foot><span class=sub>{e(opened)}{'' if p['stop'] or p['target'] else ' · no stop/target'}</span>
+    <form method=post action=/api/close onsubmit="return confirm('Remove {e(t)} from the scanner? Do this after you sell it on Fidelity.')">
       <input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
-      <button class=small>Sold it</button></form></div>
-</div>""")
-        pos_html = "".join(rows) or "<p class=muted>No positions. Add one below.</p>"
-        tot_cls = "up" if total >= 0 else "down"
+      <button class=ghost>Sold it</button></form></div>
+</article>""")
+        pos_html = "".join(cards) or "<div class='card empty'>No positions. Add a fill below and the scanner will watch it.</div>"
 
-        # alerts
+        # ---------- market tiles ----------
+        def tile(label, value, sub="", cls=""):
+            return f"<div class=tile><div class=tile-label>{label}</div><div class='tile-value {cls}'>{value}</div><div class=tile-sub>{sub}</div></div>"
+
+        def idx(t):
+            if t in prices and t in refs:
+                ch = (prices[t] / refs[t][0] - 1) * 100
+                return tile(t, f"{prices[t]:.2f}", f"<span class={'up' if ch >= 0 else 'down'}>{ch:+.2f}%</span>")
+            return tile(t, f"{prices[t]:.2f}" if t in prices else "—")
+        v, vch = vix
+        tiles = (tile("Open P&L", money(total), f"{len(book['position'])} position{'s' if len(book['position']) != 1 else ''}",
+                      "up" if total >= 0 else "down")
+                 + tile("Today", money(day_total), "change since yesterday's close", "up" if day_total >= 0 else "down")
+                 + idx("SPY") + idx("QQQ")
+                 + tile("VIX", f"{v:.2f}" if v else "—",
+                        (f"<span class={'down' if vch > 0 else 'up'}>{vch:+.1f}%</span>" if vch is not None else ""),
+                        "warn" if v and v >= 20 else ""))
+
+        # ---------- day timeline ----------
+        timeline = ""
+        if w:
+            start, end = w["open"], (ev or w["close"]) + dt.timedelta(minutes=5)
+            span = (end - start).total_seconds()
+            x = lambda t: max(0.0, min(100.0, (t - start).total_seconds() / span * 100))
+            at = lambda hhmm: dt.datetime.combine(now.date(), scanner.hm(hhmm), tzinfo=scanner.CT)
+            recap = w["close"] - dt.timedelta(minutes=self.cfg["alerts"].get("recap_minutes_before_close", 30))
+            events = ([("Morning list", at(self.cfg["swing"]["morning_list"]))]
+                      + [("Pullback scan", at(t)) for t in self.cfg["pullback"]["scan_times"]]
+                      + [("Flatten scalps", w["flat"]), ("Recap", recap), ("Close", w["close"]),
+                         ("Evening check", ev)])
+            events = [(n, t) for n, t in events if t and start <= t <= end]
+            marks = "".join(f"<span class='ev{' past' if t <= now else ''}' style='left:{x(t):.1f}%' title='{e(n)} {scanner.clock(t)}'></span>"
+                            for n, t in events)
+            hours = "".join(f"<span class=hr style='left:{x(h):.1f}%'>{scanner.clock(h).split(':')[0]}</span>"
+                            for h in (start.replace(minute=0) + dt.timedelta(hours=i) for i in range(1, 8))
+                            if start < h < end)
+            needle = f"<span class=nowline style='left:{x(now):.1f}%'></span>" if start <= now <= end else ""
+            nxt = next(((n, t) for n, t in sorted(events, key=lambda a: a[1]) if t > now), None)
+            if nxt:
+                mins = int((nxt[1] - now).total_seconds() // 60)
+                when = f"in {mins // 60}h {mins % 60}m" if mins >= 60 else f"in {mins} min"
+                next_txt = f"Next: <b>{e(nxt[0])}</b> at {scanner.clock(nxt[1])} · {when}"
+            else:
+                next_txt = "Done for today. Scanner starts again 8:25 CT next trading day."
+            timeline = f"""<section class='card timeline'>
+  <div class=tl-head><span class=label>Today</span><span class=sub>{next_txt}</span></div>
+  <div class=tl-track><span class=scalp style='left:{x(w["first_entry"]):.1f}%;width:{x(w["last_entry"]) - x(w["first_entry"]):.1f}%'
+    title='Scalp window {scanner.clock(w["first_entry"])}-{scanner.clock(w["last_entry"])}'></span>{marks}{needle}</div>
+  <div class=tl-hours>{hours}</div>
+  <div class=tl-legend><span><i class=sw-scalp></i>Scalp window {scanner.clock(w["first_entry"])}–{scanner.clock(w["last_entry"])}</span>
+    <span><i class=sw-ev></i>Scans, recap &amp; checks (hover for times)</span></div>
+</section>"""
+
+        # ---------- alerts ----------
+        kinds = [("Check with Claude", "setup", "Setup"), ("Big move", "move", "Move"), ("Morning", "list", "List"),
+                 ("Today's recap", "recap", "Recap"), ("Flatten", "remind", "Reminder"), ("Evening", "evening", "Evening"),
+                 ("Pullback watchlist", "evening", "Watchlist")]
         al = []
         for a in alerts.today_alerts(today=today)[:30]:
+            kind, label = next(((k, l) for pre, k, l in kinds if a["title"].startswith(pre)), ("other", "Note"))
+            if kind == "move" and re.search(r" -\d", a["title"]):
+                kind = "move down"
             m = re.search(r'send: "([^"]+)"', a["body"])
             ask = m.group(1) if m else ""
             if not ask and a["title"].startswith("Morning lists"):
                 mt = morning_today(today)
                 ask = "check morning list: " + " ".join(mt["names"]) if mt else ""
-            copy = (f"<button class=small onclick=\"copyText(this, {e(json.dumps(ask))})\">Copy for Claude</button>"
+            copy = (f"<button class=ghost onclick=\"event.preventDefault();copyText(this, {e(json.dumps(ask))})\">Copy for Claude</button>"
                     if ask else "")
-            al.append(f"""<details class=card><summary><span class=muted>{e(a['time'][11:16])}</span>
- {e(a['title'])}</summary><pre>{e(a['body'])}</pre>{copy}</details>""")
-        alerts_html = "".join(al) or "<p class=muted>No alerts yet today.</p>"
+            al.append(f"""<details class='alert k-{kind.split()[0]}{' down' if 'down' in kind else ''}'><summary>
+  <span class=a-time>{e(a['time'][11:16])}</span><span class='a-kind'>{label}</span><span class=a-title>{e(a['title'])}</span>{copy}</summary>
+  <pre>{e(a['body'])}</pre></details>""")
+        alerts_html = "".join(al) or "<div class='card empty'>No alerts yet today.</div>"
 
-        # morning list
+        # ---------- morning list ----------
         mt = morning_today(today)
         checked, skipped = pos.checked(book, today), pos.skipped(book, today)
         if mt:
             todo = [n for n in mt["names"] if n not in checked]
-            morning_html = (f"<pre>Lane 2 (catalyst):\n{e(chr(10).join(mt['lane2']) or 'none')}\n\n"
-                            f"Lane 3 (earnings):\n{e(chr(10).join(mt['lane3']) or 'none')}</pre>" +
-                            (f"""<button class=small onclick="copyText(this, {e(json.dumps('check morning list: ' + ' '.join(todo)))})">Copy for Claude</button>
-<form method=post action=/api/checked-morning class=inline><input type=hidden name=from value=page>
-<button class=small>Mark all checked</button></form>""" if todo else "<p class=muted>All checked.</p>"))
+            rows = lambda xs: "".join(f"<li><b>{e(x.split()[0])}</b> {e(' '.join(x.split()[1:]))}</li>" for x in xs) or "<li class=sub>none</li>"
+            morning_html = (f"<div class=sub>Lane 2 · catalyst</div><ul class=plain>{rows(mt['lane2'])}</ul>"
+                            f"<div class=sub>Lane 3 · earnings</div><ul class=plain>{rows(mt['lane3'])}</ul>" +
+                            (f"""<div class=actions><button class=ghost onclick="copyText(this, {e(json.dumps('check morning list: ' + ' '.join(todo)))})">Copy for Claude</button>
+<form method=post action=/api/checked-morning><input type=hidden name=from value=page><button>Mark all checked</button></form></div>"""
+                             if todo else "<div class='sub ok-text'>✓ All checked</div>"))
         else:
-            morning_html = "<p class=muted>No morning list today (it goes out at 8:40 CT when something qualifies).</p>"
+            morning_html = "<div class=sub>No morning list today. It goes out at 8:40 CT when something new qualifies.</div>"
 
-        sk = "".join(f"""<form method=post action=/api/unskip class=chip><input type=hidden name=from value=page>
-<input type=hidden name=ticker value='{e(t)}'>{e(t)} <button title='bring back'>×</button></form>""" for t in sorted(skipped))
-        ck = " ".join(e(t) for t in sorted(checked))
+        chips = lambda names, action: "".join(
+            f"""<form method=post action=/api/{action} class=chip><input type=hidden name=from value=page>
+<input type=hidden name=ticker value='{e(t)}'>{e(t)}<button title=remove>×</button></form>""" for t in sorted(names))
+        ck = " ".join(f"<span class=chip>{e(t)}</span>" for t in sorted(checked))
         wl = "".join(f"""<form method=post action=/api/unwatch class=chip><input type=hidden name=from value=page>
-<input type=hidden name=ticker value='{e(x['ticker'])}'>{e(x['ticker'])} {'above ' + str(x['above']) if 'above' in x else 'below ' + str(x.get('below'))}
-{f"({prices[x['ticker']]:.2f})" if x['ticker'] in prices else ''} <button>×</button></form>""" for x in book["watch"])
+<input type=hidden name=ticker value='{e(x['ticker'])}'>{e(x['ticker'])} {'≥ ' + str(x['above']) if 'above' in x else '≤ ' + str(x.get('below'))}
+{f"<span class=sub>({prices[x['ticker']]:.2f})</span>" if x['ticker'] in prices else ''}<button>×</button></form>""" for x in book["watch"])
         lanes = "".join(f"<option>{l}</option>" for l in pos.LANES)
-        spy = f"SPY {prices['SPY']:.2f}" if "SPY" in prices else ""
         flash = f"<div class=flash>{e(msg)}</div>" if msg else ""
+        risk = pos.swing_risk(book)
+        cap = self.cfg["pullback"]["combined_risk_cap"]
 
         return f"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name=apple-mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-title content="Desk">
 <meta name=apple-mobile-web-app-status-bar-style content=black-translucent>
 <link rel=manifest href=/manifest.json><title>Trading desk</title>
-<style>
-:root{{--bg:#f6f7f9;--card:#fff;--text:#14161a;--muted:#6b7280;--line:#e5e7eb;--up:#0a7d32;--down:#c0262d;--accent:#2457d6;--on-accent:#fff}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#0f1115;--card:#181b21;--text:#e8eaed;--muted:#9aa0a6;--line:#2a2e35;--up:#3ccf6e;--down:#ff6b6b;--accent:#7aa2ff;--on-accent:#0f1115}}}}
-*{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 -apple-system,system-ui,sans-serif;
-padding:max(16px,env(safe-area-inset-top)) 16px 40px}} main{{max-width:640px;margin:0 auto}}
-h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:24px 0 8px}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:8px 0}}
-.row{{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}}
-.muted{{color:var(--muted);font-size:13px}} .big{{font-weight:600;font-variant-numeric:tabular-nums}}
-.up{{color:var(--up)}} .down{{color:var(--down)}} pre{{white-space:pre-wrap;font:13px ui-monospace,Menlo,monospace;margin:8px 0}}
-summary{{cursor:pointer}} .dot{{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}}
-.dot.ok{{background:var(--up)}} .dot.off{{background:var(--down)}}
-button,input,select{{font:inherit;color:inherit}} button{{background:var(--accent);color:var(--on-accent);border:0;border-radius:8px;padding:8px 12px}}
-button.small{{padding:5px 10px;font-size:13px}} input,select{{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;min-width:0}}
-form.inline{{display:inline}} .grid{{display:grid;grid-template-columns:1fr 1fr;gap:8px}} .grid input,.grid select{{width:100%}}
-ul.rules{{margin:8px 0 0;padding-left:18px}} ul.rules li{{margin:4px 0}}
-.tag{{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.04em;border-radius:4px;padding:1px 5px;
-border:1px solid var(--line);color:var(--muted)}} .tag.must{{color:var(--down);border-color:var(--down)}}
-.tag.grade{{color:var(--accent);border-color:var(--accent)}}
-.chip{{display:inline-flex;align-items:center;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:2px 4px 2px 10px;margin:2px}}
-.chip button{{background:none;color:var(--muted);padding:2px 6px}} .flash{{background:var(--accent);color:var(--on-accent);border-radius:8px;padding:8px 12px;margin:8px 0}}
-</style></head><body><main>
-<h1>Trading desk</h1>
-<div class=muted>{status} · {e(session)}</div>
-<div class=muted>Last log: {e(last[:110])}</div>
+<style>{CSS}</style></head><body>
+<header class=top><div class=brand><span class=logo>▲</span>Trading desk</div>
+  <div class=pills>{mkt}{scn}<span class='pill clock'>{now:%a %b %d} · {scanner.clock(now)} CT</span></div></header>
 {flash}
-<h2>Positions <span class='{tot_cls}' style='float:right'>{money(total)}</span></h2>
-{pos_html}
-<div class=muted>Open swing risk (lanes 2+4): ${pos.swing_risk(book):,.2f} of ${self.cfg['pullback']['combined_risk_cap']:,.0f} · {e(spy)} · prices refresh every minute</div>
-<h2>Today's alerts</h2>
-{alerts_html}
-<h2>Morning list</h2>
-<div class=card>{morning_html}</div>
-<h2>Lane rules</h2>
-{rules_html()}
-<h2>Checked today</h2>
-<div class=card><div class=muted>{ck or 'none'}</div>
-<form method=post action=/api/checked class=row style=margin-top:8px><input type=hidden name=from value=page>
-<input name=tickers placeholder="META DIS" autocapitalize=characters style=flex:1><button class=small>Mark checked</button></form>
-{"<form method=post action=/api/unchecked><input type=hidden name=from value=page><button class=small>Clear</button></form>" if ck else ""}</div>
-<h2>Skipped</h2>
-<div class=card>{sk or "<span class=muted>none</span>"}
-<form method=post action=/api/skip class=row style=margin-top:8px><input type=hidden name=from value=page>
-<input name=ticker placeholder=UPS autocapitalize=characters style=flex:1><input name=days type=number value=7 min=0 style=width:70px>
-<button class=small>Skip</button></form></div>
-<h2>Price watches</h2><div class=card>{wl or "<span class=muted>none</span>"}</div>
-<h2>Add a position (after it fills on Fidelity)</h2>
-<form method=post action=/api/add class=card><input type=hidden name=from value=page><div class=grid>
-<input name=ticker placeholder=Ticker autocapitalize=characters required><select name=lane>{lanes}</select>
-<input name=shares placeholder=Shares inputmode=numeric required><input name=entry placeholder="Fill price" inputmode=decimal required>
-<input name=stop placeholder="Stop (0 = none)" inputmode=decimal required><input name=target placeholder="Target (0 = none)" inputmode=decimal required>
-<input name=opened type=date value="{today.isoformat()}"><button>Add</button></div></form>
-<h2>Tools</h2>
-<form method=post action=/api/test-alert class=inline><input type=hidden name=from value=page><button class=small>Send test alert</button></form>
-<p class=muted>This page never places orders. Trade on Fidelity; send "check TICKER lane" to Claude before buying.</p>
+<section class=tiles>{tiles}</section>
+{timeline}
+<div class=grid>
+<main>
+  <h2>Positions <span class=sub>swing risk ${risk:,.0f} of ${cap:,.0f}</span></h2>
+  {pos_html}
+  <h2>Today's alerts</h2>
+  <div class=alerts>{alerts_html}</div>
+  <h2>Lane rules</h2>
+  {rules_html()}
 </main>
+<aside>
+  <h2>Morning list</h2>
+  <section class=card>{morning_html}</section>
+  <h2>Checked today</h2>
+  <section class=card><div class=chips>{ck or "<span class=sub>none</span>"}</div>
+    <form method=post action=/api/checked class=inline-form><input type=hidden name=from value=page>
+      <input name=tickers placeholder="META DIS" autocapitalize=characters><button>Mark checked</button></form>
+    {"<form method=post action=/api/unchecked><input type=hidden name=from value=page><button class=ghost>Clear list</button></form>" if checked else ""}</section>
+  <h2>Skipped</h2>
+  <section class=card><div class=chips>{chips(skipped, 'unskip') or "<span class=sub>none</span>"}</div>
+    <form method=post action=/api/skip class=inline-form><input type=hidden name=from value=page>
+      <input name=ticker placeholder=UPS autocapitalize=characters><input name=days type=number value=7 min=0 class=days title=days>
+      <button>Skip</button></form></section>
+  <h2>Price watches</h2>
+  <section class=card><div class=chips>{wl or "<span class=sub>none</span>"}</div></section>
+  <h2>Add a position</h2>
+  <form method=post action=/api/add class='card add'><input type=hidden name=from value=page>
+    <div class=sub>After it fills on Fidelity.</div>
+    <div class=form-grid>
+      <input name=ticker placeholder=Ticker autocapitalize=characters required><select name=lane>{lanes}</select>
+      <input name=shares placeholder=Shares inputmode=numeric required><input name=entry placeholder="Fill price" inputmode=decimal required>
+      <input name=stop placeholder="Stop (0 = none)" inputmode=decimal required><input name=target placeholder="Target (0 = none)" inputmode=decimal required>
+      <input name=opened type=date value="{today.isoformat()}"><button>Add position</button></div></form>
+  <h2>Tools</h2>
+  <section class=card><form method=post action=/api/test-alert><input type=hidden name=from value=page>
+    <button class=ghost>Send test alert to iPhone</button></form>
+    <p class=sub>Never places orders. Trade on Fidelity, and send "check TICKER lane" to Claude before buying.</p></section>
+</aside>
+</div>
 <script>
 function copyText(btn, text) {{
-  const done = () => {{ const t = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = t, 1500); }};
-  if (navigator.clipboard && window.isSecureContext) {{ navigator.clipboard.writeText(text).then(done); return; }}
+  const done = () => {{ const t = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => btn.textContent = t, 1500); }};
+  if (navigator.clipboard && window.isSecureContext) {{ navigator.clipboard.writeText(text).then(done, () => prompt('Copy this:', text)); return; }}
   const ta = document.createElement('textarea'); ta.value = text; ta.setAttribute('readonly', '');
   ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta);
   ta.select(); ta.setSelectionRange(0, text.length); try {{ document.execCommand('copy'); done(); }} catch (e) {{ prompt('Copy this:', text); }}
   ta.remove();
 }}
-// refresh every minute unless you're typing or have an alert open
 setInterval(() => {{
   const a = document.activeElement;
   if (a && (a.tagName === 'INPUT' || a.tagName === 'SELECT')) return;
@@ -421,6 +508,94 @@ setInterval(() => {{
 }}, 60000);
 if (location.search.includes('msg=')) history.replaceState(null, '', '/');
 </script></body></html>"""
+
+
+CSS = """
+:root{--bg:#f4f5f8;--card:#fff;--card2:#f8f9fb;--text:#111318;--muted:#667085;--line:#e4e7ec;
+--up:#067647;--up-bg:#ecfdf3;--down:#c01048;--down-bg:#fff1f3;--accent:#3e4ef0;--on-accent:#fff;--warn:#b54708;
+--scalp:#f79009;--catalyst:#7a5af8;--earnings:#0e9384;--pullback:#2e90fa;--hold:#98a2b3;--shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.08)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0d12;--card:#141821;--card2:#1a1f2a;--text:#eef0f4;--muted:#8a93a6;--line:#252b38;
+--up:#47cd89;--up-bg:rgba(71,205,137,.12);--down:#fd6f8e;--down-bg:rgba(253,111,142,.12);--accent:#8098f9;--on-accent:#0b0d12;--warn:#fdb022;--shadow:none}}
+*{box-sizing:border-box} html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;
+padding:max(16px,env(safe-area-inset-top)) 16px 48px;max-width:1180px;margin:0 auto;font-variant-numeric:tabular-nums}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.brand{font-size:18px;font-weight:700;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+.logo{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--accent);color:var(--on-accent);font-size:13px}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;padding:4px 10px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--muted)}
+.pill i{width:7px;height:7px;border-radius:50%;background:currentColor}
+.pill.live,.pill.ok{color:var(--up);background:var(--up-bg);border-color:transparent} .pill.bad{color:var(--down);background:var(--down-bg);border-color:transparent}
+.pill.live i{animation:pulse 2s infinite} @keyframes pulse{50%{opacity:.35}}
+h2{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:24px 0 10px;display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+h2 .sub{text-transform:none;letter-spacing:0;font-weight:400}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:0 0 10px;box-shadow:var(--shadow)}
+.empty{color:var(--muted);text-align:center;padding:20px}
+.sub{color:var(--muted);font-size:12.5px} .up{color:var(--up)} .down{color:var(--down)} .warn{color:var(--warn)} .ok-text{color:var(--up);margin-top:8px}
+.tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;box-shadow:var(--shadow);min-width:0}
+.tile:first-child{background:linear-gradient(135deg,var(--card),var(--card2))}
+.tile-label{font-size:12px;color:var(--muted);font-weight:500} .tile-value{font-size:22px;font-weight:700;letter-spacing:-.02em;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile:first-child .tile-value{font-size:26px} .tile-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.timeline{margin-top:10px} .tl-head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.label{font-weight:600}
+.tl-track{position:relative;height:10px;border-radius:999px;background:var(--card2);border:1px solid var(--line)}
+.tl-track .scalp{position:absolute;top:0;bottom:0;background:color-mix(in srgb,var(--scalp) 30%,transparent);border-radius:999px}
+.tl-track .ev{position:absolute;top:50%;width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:var(--card);border:2px solid var(--accent)}
+.tl-track .ev.past{background:var(--accent)}
+.nowline{position:absolute;top:-6px;bottom:-6px;width:2px;margin-left:-1px;background:var(--down);border-radius:2px}
+.nowline:after{content:"now";position:absolute;top:-16px;left:50%;transform:translateX(-50%);font-size:10px;color:var(--down);font-weight:600}
+.tl-hours{position:relative;height:16px;margin-top:6px} .hr{position:absolute;transform:translateX(-50%);font-size:11px;color:var(--muted)}
+.tl-legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px}
+.tl-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.sw-scalp{background:color-mix(in srgb,var(--scalp) 45%,transparent)} .sw-ev{border:2px solid var(--accent);border-radius:50%!important}
+.grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:20px}
+.pos{border-left:4px solid var(--hold)} .pos.lane-scalp{border-left-color:var(--scalp)} .pos.lane-catalyst{border-left-color:var(--catalyst)}
+.pos.lane-earnings{border-left-color:var(--earnings)} .pos.lane-pullback{border-left-color:var(--pullback)}
+.pos-head{display:flex;justify-content:space-between;gap:12px} .sym{font-size:20px;font-weight:700;letter-spacing:-.01em}
+.right{text-align:right} .pnl{font-size:22px;font-weight:700;letter-spacing:-.02em}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;padding:2px 9px;border-radius:999px;background:var(--card2);border:1px solid var(--line);margin:2px 4px 2px 0}
+.chip.lane-scalp{color:var(--scalp)} .chip.lane-catalyst{color:var(--catalyst)} .chip.lane-earnings{color:var(--earnings)}
+.chip.lane-pullback{color:var(--pullback)} .chip.lane-hold{color:var(--muted)}
+.chip button{background:none;border:0;color:var(--muted);padding:0 2px;font-size:14px;cursor:pointer}
+form.chip{margin:2px 4px 2px 0} .chips{display:flex;flex-wrap:wrap;margin-bottom:8px}
+.meter{margin-top:12px} .meter-track{position:relative;height:6px;border-radius:999px;
+background:linear-gradient(90deg,var(--down-bg),var(--card2) 40%,var(--card2) 60%,var(--up-bg));border:1px solid var(--line)}
+.meter .tick{position:absolute;top:-3px;bottom:-3px;width:1px;background:var(--line)} .meter .mid{position:absolute;left:50%;top:-4px;bottom:-4px;width:2px;margin-left:-1px;background:var(--muted);opacity:.5}
+.needle{position:absolute;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;border:3px solid var(--card);box-shadow:0 0 0 1px var(--line)}
+.needle.up{background:var(--up)} .needle.down{background:var(--down)}
+.meter-label,.bracket-labels{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:6px}
+.bracket{margin-top:12px} .bracket-track{position:relative;height:6px;border-radius:999px;background:var(--card2);border:1px solid var(--line)}
+.bracket .fill{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:color-mix(in srgb,var(--earnings) 35%,transparent)}
+.bracket .entry{position:absolute;top:-4px;bottom:-4px;width:2px;margin-left:-1px;background:var(--muted)}
+.bracket .now{position:absolute;top:50%;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:var(--text);border:2px solid var(--card)}
+.pos-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+.alerts{display:flex;flex-direction:column;gap:6px}
+.alert{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--hold);border-radius:12px;box-shadow:var(--shadow)}
+.alert summary{display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;list-style:none;flex-wrap:wrap} .alert summary::-webkit-details-marker{display:none}
+.alert pre{margin:0;padding:0 12px 12px;white-space:pre-wrap;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+.a-time{color:var(--muted);font-size:12px;width:38px} .a-title{flex:1;min-width:160px;font-weight:500}
+.a-kind{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;padding:2px 7px;border-radius:6px;background:var(--card2);color:var(--muted)}
+.k-setup{border-left-color:var(--scalp)} .k-setup .a-kind{color:var(--scalp)}
+.k-move{border-left-color:var(--up)} .k-move .a-kind{color:var(--up)} .k-move.down{border-left-color:var(--down)} .k-move.down .a-kind{color:var(--down)}
+.k-list{border-left-color:var(--catalyst)} .k-list .a-kind{color:var(--catalyst)}
+.k-recap{border-left-color:var(--accent)} .k-recap .a-kind{color:var(--accent)}
+.k-remind,.k-evening{border-left-color:var(--earnings)} .k-remind .a-kind,.k-evening .a-kind{color:var(--earnings)}
+ul.plain{list-style:none;margin:4px 0 12px;padding:0} ul.plain li{padding:4px 0;border-bottom:1px dashed var(--line);font-size:13px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+button,input,select{font:inherit;color:inherit}
+button{background:var(--accent);color:var(--on-accent);border:0;border-radius:9px;padding:8px 14px;font-weight:600;font-size:13px;cursor:pointer;white-space:nowrap;flex:none}
+button:hover{filter:brightness(1.08)} button.ghost{background:transparent;color:var(--accent);border:1px solid var(--line);font-weight:500;padding:6px 11px}
+input,select{background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0;width:100%}
+input:focus,select:focus{outline:2px solid color-mix(in srgb,var(--accent) 45%,transparent);outline-offset:0;border-color:var(--accent)}
+.inline-form{display:flex;gap:6px;margin-bottom:6px} .inline-form .days{width:64px;flex:none}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.flash{background:var(--accent);color:var(--on-accent);border-radius:12px;padding:10px 14px;margin:0 0 12px;font-weight:500}
+details.card summary{cursor:pointer} ul.rules{margin:10px 0 0;padding-left:18px} ul.rules li{margin:5px 0}
+.tag{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;border-radius:5px;padding:1px 6px;border:1px solid var(--line);color:var(--muted)}
+.tag.must{color:var(--down);border-color:color-mix(in srgb,var(--down) 50%,transparent)} .tag.grade{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,transparent)}
+@media (max-width:860px){.grid{grid-template-columns:1fr;gap:0} .tiles{grid-template-columns:repeat(2,1fr)} .tile:first-child{grid-column:span 2}}
+"""
 
 
 # ---------- HTTP wrapper ----------
