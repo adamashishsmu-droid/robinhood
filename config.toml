@@ -1,8 +1,8 @@
 # Scalp scanner settings. Every rule number lives here; edit and restart to change a rule.
 
 [alerts]
-# Phone alerts via ntfy (free). Install the "ntfy" app, subscribe to this topic name.
-# Make it long and random: anyone who knows the name can read your alerts.
+# Phone alerts via ntfy (free). Put YOUR topic in local.toml, not here, so updates
+# don't wipe it:   [alerts]   ntfy_topic = "scalps-xxxxxxxx"
 ntfy_topic = "CHANGE-ME-to-something-random-8h3k2q"
 ntfy_server = "https://ntfy.sh"
 flatten_reminder = true          # push a reminder 5 min before the flat time
@@ -48,12 +48,64 @@ rsi_low = 50
 rsi_high = 72
 min_relvol = 1.2
 max_target_atr = 3.0
+vwap_close_call_pct = 0.2        # within this of VWAP: ticket says confirm on Fidelity
 min_score = 8
 stricter_after = "13:00"         # after this, need 9/10
 
+# ---------- Swing lanes (daily bars) ----------
+[swing]
+# Liquid stocks the pullback / catalyst / earnings lanes look at. Add or remove freely.
+universe = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "AVGO", "TSLA", "AMD", "NFLX",
+            "CRM", "ORCL", "ADBE", "QCOM", "TXN", "LRCX", "KLAC", "INTC", "ARM", "SMCI",
+            "JPM", "WFC", "GS", "MS", "C", "V", "MA", "AXP", "PYPL", "SCHW",
+            "UNH", "LLY", "JNJ", "ABBV", "MRK", "PFE", "TMO", "ISRG", "AMGN", "VRTX",
+            "HD", "LOW", "COST", "WMT", "TGT", "MCD", "SBUX", "NKE", "DIS", "CMG",
+            "CAT", "DE", "GE", "HON", "BA", "RTX", "LMT", "UPS", "XOM", "CVX",
+            "COP", "SLB", "UBER", "ABNB", "SHOP", "PLTR", "PANW", "CRWD", "NET", "SNOW",
+            "IBM", "CSCO", "ANET", "DELL", "COIN", "DG", "FTNT", "NOW", "INTU", "MRVL"]
+exclude = ["MU"]                 # related to a held position (MUU) or otherwise off-limits
+morning_list = "08:40"           # catalyst + earnings candidate lists
+evening_check_minutes_after_close = 10
+
+[pullback]                       # lane 4
+max_risk = 300.0
+max_position = 10000.0           # most cash in one swing; shares shrink to fit (buys stay within cash)
+combined_risk_cap = 600.0        # open risk lanes 2 + 4
+near_sma20_pct = 3.0
+touch_days = 3
+min_adx = 20.0
+min_avg_volume = 1000000
+min_price = 10.0
+min_r_to_t1 = 1.5
+earnings_buffer_days = 21        # calendar days, about 15 trading days
+rsi_low = 40
+rsi_high = 55
+max_pullback_frac = 0.5
+stop_atr_min = 1.0
+stop_atr_max = 1.5
+vix_max = 20.0
+entry_cushion = 0.05
+min_score = 8
+time_stop_days = 15              # trading days
+scan_times = ["08:50", "10:00", "11:30", "13:30"]
+
+[catalyst]                       # lane 2 (technicals only; the catalyst needs judgment)
+min_adx = 20.0
+earnings_buffer_days = 7
+max_names = 8
+time_stop_days = 7
+
+[earnings]                       # lane 3 (list only)
+days_ahead = 7
+
+[monitor]
+near_stop_pct = 1.0
+near_target_pct = 1.0
+
 [claude]
 # Optional: when a ticket fires, ask Claude Code (on your subscription, no API bill)
-# to check news/catalysts and reply TAKE or SKIP. Needs the `claude` CLI installed
+# to check news/catalysts and reply TAKE or SKIP, and to look for catalysts on the
+# morning lane 2 list. Needs the `claude` CLI installed
 # and logged in on this computer. Uses your plan's usage allowance.
 enabled = false
 command = ["claude", "-p"]

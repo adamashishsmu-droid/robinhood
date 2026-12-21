@@ -1,100 +1,114 @@
-# Scalp scanner (free)
+# Trading desk scanner (free)
 
-Runs the lane 1 scalp checks from LEDGER.md every 5 minutes, 8:45 to 2:10 CT. When a setup
-grades 8/10 or better (9/10 after 1:00), it sends a full ticket to your phone: shares, limit
-price, OCO target and stop. **It never places orders.** You still buy on Fidelity.
+Runs the LEDGER.md checks for all four lanes and pushes to your phone through ntfy.
+**It never places orders.** You trade on Fidelity.
 
-Cost: $0. Data comes from Yahoo Finance (no account needed), phone alerts from ntfy (free app),
-and it runs on your own computer.
+| Lane | What the scanner does | When (CT) |
+|---|---|---|
+| 1. Scalp | Full checks on 5-min bars, ticket with shares / limit / OCO | Every 5 min, 8:45–2:10 |
+| 4. Pullback swing | Full checks on daily bars, GTC OCO ticket (best one only) | 8:50, 10:00, 11:30, 1:30 |
+| 2. Catalyst swing | Technical MUSTs only. The candidate list goes to you (or Claude) to find the catalyst | 8:40 |
+| 3. Earnings swing | List of uptrending names with earnings within a week | 8:40 |
+| Position monitor | Near stop or target, +1R (move stop to breakeven), price watches | Every 5 min, 8:30–3:00 |
+| Evening check | Close below 50 SMA (pullback exit), time stops, P&L summary, tomorrow's pullback watchlist | 3:10 |
+| Flatten reminder | "Flatten scalps by 2:25" | 2:20 |
 
-## Setup (about 10 minutes, one time)
+Cost: $0. Data comes from Yahoo Finance, phone alerts from the free ntfy app, and it runs on your Mac.
 
-1. **Install Python 3.11 or newer** from python.org. On Windows, tick "Add Python to PATH".
-2. **Get this folder onto your computer.**
-3. **Install the libraries.** Open Terminal (Mac) or PowerShell (Windows) in this folder and run:
-   ```
-   pip install -r requirements.txt
-   ```
-4. **Set up phone alerts.**
-   - Install the free **ntfy** app on your iPhone.
-   - Make up a long random topic name, for example `my-scalps-x7k29qpl`.
-   - In the app, tap + and subscribe to that topic.
-   - Put the same name in `config.toml` as `ntfy_topic`.
-   - Anyone who knows the topic name can read your alerts, so keep it random.
-5. **Test the alert:** `python scanner.py --test-alert`. A push should show up on your phone.
-6. **Test a scan:** `python scanner.py --once`. This prints every ticker with pass/fail.
+## First-time setup (Mac)
+
+```
+curl -L -o ~/Downloads/scanner.zip https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner
+unzip -oq ~/Downloads/scanner.zip -d ~/Desktop && mv ~/Desktop/robinhood-scalp-scanner ~/Desktop/scalp-scanner
+cd ~/Desktop/scalp-scanner && pip3 install -r requirements.txt
+```
+
+Your private settings live in `local.toml` and your trades in `positions.toml`. Updates never
+replace either file. To create local.toml:
+
+```
+printf '[alerts]\nntfy_topic = "YOUR-TOPIC"\n' > local.toml
+```
+
+## Updating to a new version
+
+```
+cd ~/Desktop && curl -L -o ~/Downloads/scanner.zip https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner && unzip -oq ~/Downloads/scanner.zip -d ~/Desktop && cp -R ~/Desktop/robinhood-scalp-scanner/. ~/Desktop/scalp-scanner/ && rm -rf ~/Desktop/robinhood-scalp-scanner && cd ~/Desktop/scalp-scanner
+```
 
 ## Daily use
 
 ```
-python scanner.py
+cd ~/Desktop/scalp-scanner && python3 scanner.py
 ```
 
-Start it before 8:45 CT and leave the window open. On days the market is closed it just waits.
-Stop it with Ctrl+C. The computer has to stay awake: turn off sleep while it runs.
+Start it before 8:40 CT and leave the Terminal window open until about 3:15. Keep the Mac awake
+while it's plugged in. Stop it with Ctrl+C.
 
-To run it automatically each weekday, add a scheduled job at 8:35 CT that runs
-`python /path/to/scalp-scanner/scanner.py`. On a Mac use cron; on Windows use Task Scheduler.
+## Telling it about your trades
 
-## What it checks
+The monitor only knows what you add. **Run --add after every fill and --close after every exit.**
 
-These are the same numbers as LEDGER.md. All of them live in `config.toml`.
+```
+python3 scanner.py --add TICKER LANE SHARES ENTRY STOP TARGET [OPENED-DATE]
+python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 2026-12-17
+python3 scanner.py --close MUU
+python3 scanner.py --watch MU above 806 "MUU recovery level"
+python3 scanner.py --unwatch MU
+python3 scanner.py --positions            # live P&L
+```
 
-| Check | Rule |
-|---|---|
-| MUST: VWAP | Price above VWAP and no more than 5% above |
-| MUST: EMA | 9 EMA above 20 EMA, price above both (5-min) |
-| MUST: ADX | ADX(14) at least 20 |
-| MUST: Volume | Last 5-min bar at least 100k shares or $3M |
-| MUST: Spread | No more than 0.05% or 1¢ |
-| GRADE: RSI | 50–72 |
-| GRADE: RelVol | Last bar at least 1.2× the average of the previous 20 bars |
-| GRADE: MACD | Histogram positive and not shrinking for 3 bars |
-| GRADE: Stop/Target | Higher low in place, target no more than 3 ATR away |
-| Market | Longs lose a point when SPY and QQQ are both below VWAP and their 9 EMA. Inverse ETFs lose a point when both are above. |
-| VIX | VIX up more than 8% on the day halves the risk |
-| Time | No tickets before 8:45 or after 2:10. After 1:00 a ticket needs 9/10. No tickets in the 15 min before a listed economic release. Push reminder to flatten at 2:20. |
+LANE is one of: scalp, catalyst, earnings, pullback, hold. For a holding with no stop or target,
+use 0 for both. When you move a stop to breakeven, --close the position and --add it again with
+the new stop; the +1R alert prints the exact commands.
 
-Scoring starts at 10. Each failed GRADE costs 1 point, and so does the market being against
-the trade. A failed MUST means no ticket.
+## Run any job by hand
 
-**Ticket math:**
-- Entry = ask + 5¢.
-- Target = entry × 1.012.
-- Stop = whichever is lower: just under the last 30 minutes' low, or 1 ATR below entry.
-- Shares = $50 ÷ (entry − stop), capped at $4,000 of stock.
+```
+python3 scanner.py --once        # scalp scan
+python3 scanner.py --pullback    # pullback scan
+python3 scanner.py --morning     # catalyst + earnings lists
+python3 scanner.py --evening     # evening check
+python3 scanner.py --check SOXL SQQQ   # VWAP data check against Fidelity / Robinhood
+python3 scanner.py --test-alert
+```
 
-## Checking it against the chat
+Add `--push` to `--pullback`, `--morning` or `--evening` to also send the result to your phone.
 
-The indicator math was checked against Robinhood's values for TQQQ on Dec 21, 12:15 CT:
+## Rules
 
-| | Robinhood | Scanner |
-|---|---|---|
-| EMA 9 | 53.6848 | 53.6848 |
-| EMA 20 | 53.6123 | 53.6124 |
-| ADX | 15.77 | 15.81 |
-| RSI | 54.85 | 54.63 |
-| MACD histogram | 0.0265 | 0.0269 |
-| VWAP | 53.728 | 53.727 |
+Every number is in `config.toml`, with the same values as LEDGER.md.
 
-Run the tests with `python -m pytest -q`.
+**Lane 1, scalp**
+- MUSTs: price above VWAP and no more than 5% above it; 9 EMA above 20 EMA, with price above both; ADX(14) at least 20; spread no more than 0.05% or 1¢; last 5-min bar at least 100k shares or $3M.
+- GRADEs: RSI 50–72; relative volume at least 1.2×; MACD histogram positive and not shrinking for 3 bars; a higher low, with the target no more than 3 ATR away. Being against the market costs 1 point.
+- Needs 8/10, or 9/10 after 1:00.
+- Ticket: entry = ask + 5¢, target +1.2%. The stop is the lower of the 30-minute low and 1 ATR below entry. Risk is at most $50 and the position at most $4,000.
+- VWAP is taken from 1-minute bars. If price is within 0.2% of VWAP, the ticket tells you to confirm on Fidelity.
 
-For the first week, run it next to the chat scans and compare. Every scan is saved in
-`logs/scan_log.csv`, and `logs/scanner.log` has the full output.
+**Lane 4, pullback swing**
+- MUSTs:
+  - 20 SMA above a rising 50 SMA (higher than 10 days ago).
+  - Price within 3% of the 20 SMA, or touched it in the last 3 sessions, and above the 50 SMA.
+  - Daily ADX at least 20.
+  - Trading above the prior day's high.
+  - No earnings within about 15 trading days.
+  - Average volume at least 1M shares; price at least $10.
+  - At least 1.5R to T1, the prior swing high.
+- GRADEs: RSI 40–55 and rising; lighter volume on the pullback than on the advance; the pullback gave back no more than 50% of the advance; stop 1–1.5 ATR away and under the pullback low; SPY and QQQ above their 20-day SMAs with VIX under 20; the sector ETF above its 20 SMA.
+- Ticket: risk up to $300, position at most `max_position`, GTC OCO with a plain stop. One pullback at a time; combined open risk in lanes 2 + 4 at most $600.
+- After entry: move the stop to breakeven at +1R; exit on a daily close below the 50 SMA; time stop after 15 trading days.
 
 ## Limits
 
-- **Yahoo is unofficial.** Quotes can lag a few seconds, and Yahoo can block heavy use. If data
-  stops, you get one push for the day and the scanner keeps retrying.
-- **Bid/ask from Yahoo is sometimes missing.** The ticket then says to check the spread on
-  Fidelity before buying.
-- **Holidays and economic releases are typed into `config.toml`.** Add release times (CPI,
-  jobs, Fed) each week, and check the holiday list against the NYSE calendar.
-- **Only lane 1 (scalps) for now.** Swing, earnings and pullback lanes still go through the
-  chat and the 8:45 scheduled scan.
+- **Yahoo data is unofficial.** It can lag a few seconds or be blocked for a while. If no data
+  comes back, you get one push for the day and it keeps retrying.
+- **Yahoo sometimes leaves out bid/ask or earnings dates.** The ticket then tells you to check them yourself.
+- **Lanes 2 and 3 are lists, not tickets.** Whether a catalyst is real takes judgment, so send the lists to Claude to grade.
+- **Holidays and economic releases are typed into `config.toml`.** Add CPI, jobs and Fed times each week.
 
-## Optional: Claude review (still $0 extra)
+## Optional: Claude reviews (no extra bill)
 
-If Claude Code is installed and logged in on this computer, set `[claude] enabled = true`.
-When a ticket fires, it asks Claude to check news and reply TAKE or SKIP as a second push.
-This uses your Claude plan's normal usage, with no API bill.
+If Claude Code is installed and logged in on your Mac, set `enabled = true` under `[claude]` in
+local.toml. Claude then checks news on scalp tickets and looks for catalysts on the morning lane 2
+list. This uses your Claude plan's normal usage.

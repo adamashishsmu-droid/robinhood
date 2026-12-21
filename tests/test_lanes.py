@@ -1,0 +1,147 @@
+import datetime as dt
+
+import pandas as pd
+import pytest
+
+import monitor
+import positions as pos
+import scanner
+import swing
+from tests.helpers import pullback_chart
+
+CFG = scanner.load_cfg()
+TODAY = dt.date(2026, 12, 21)
+HOL = [dt.date(2026, 12, 25), dt.date(2027, 1, 1)]
+
+
+def run(d, **kw):
+    kw.setdefault("earnings_date", dt.date(2027, 2, 20))
+    kw.setdefault("market_ok", True)
+    kw.setdefault("sector_ok", True)
+    return swing.pullback_checks("TEST", d, CFG, today=TODAY, **kw)
+
+
+# ---------- lane 4 pullback ----------
+def test_clean_pullback_gets_ticket():
+    r = run(pullback_chart())
+    assert r.musts_pass, r.musts
+    t = r.ticket
+    assert r.score >= 8
+    assert t["risk"] <= 300 and t["cost"] <= CFG["pullback"]["max_position"]
+    assert t["risk"] == round(t["shares"] * (t["entry"] - t["stop"]), 2)
+    assert t["breakeven_at"] == round(2 * t["entry"] - t["stop"], 2)
+    assert (t["target"] - t["entry"]) / (t["entry"] - t["stop"]) >= 1.5
+    assert t["stop"] < r.stats["pull_low"]
+    text = swing.format_pullback(r, swing.add_trading_days(TODAY, 15, HOL))
+    assert "GTC OCO" in text and "plain stop" in text and "2027-01-13" in text
+
+
+def test_not_turned_up_fails():
+    d = pullback_chart().iloc[:-1]                 # stop at yesterday (still falling)
+    r = run(d)
+    assert "Turned up" in [n for n, ok, _ in r.musts if not ok]
+    assert r.ticket is None
+
+
+def test_earnings_too_close_fails():
+    r = run(pullback_chart(), earnings_date=TODAY + dt.timedelta(days=10))
+    assert not r.musts_pass and r.ticket is None
+
+
+def test_unknown_earnings_warns():
+    r = run(pullback_chart(), earnings_date=None)
+    assert any("Earnings date unknown" in w for w in r.warnings)
+
+
+def test_downtrend_fails_trend():
+    d = pullback_chart()
+    d = d.iloc[::-1].copy()
+    d.index = pullback_chart().index
+    r = run(d)
+    assert "Trend" in [n for n, ok, _ in r.musts if not ok]
+
+
+def test_market_and_sector_cost_points():
+    good = run(pullback_chart()).score
+    assert run(pullback_chart(), market_ok=False, sector_ok=False).score == good - 2
+
+
+def test_trading_day_math():
+    assert swing.add_trading_days(TODAY, 15, HOL) == dt.date(2027, 1, 13)
+    assert swing.trading_days_between(dt.date(2026, 12, 17), TODAY, HOL) == 2
+
+
+# ---------- positions ----------
+@pytest.fixture
+def book(tmp_path):
+    return tmp_path / "positions.toml"
+
+
+def test_add_close_roundtrip(book):
+    pos.add("muu", "earnings", 60, 16.52, 12.56, 21.48, "2026-12-17", path=book)
+    pos.add_watch("MU", "above", 806, "MUU recovery level", path=book)
+    data = pos.load(book)
+    assert data["position"][0] == dict(ticker="MUU", lane="earnings", shares=60, entry=16.52,
+                                       stop=12.56, target=21.48, opened="2026-12-17")
+    assert data["watch"][0]["above"] == 806.0
+    with pytest.raises(ValueError):
+        pos.add("MUU", "earnings", 1, 1, 1, 1, path=book)
+    with pytest.raises(ValueError):
+        pos.add("X", "options", 1, 1, 1, 1, path=book)
+    pos.close("MUU", path=book)
+    assert pos.load(book)["position"] == []
+
+
+def test_swing_risk(book):
+    pos.add("AAA", "pullback", 100, 50, 47, 56, path=book)     # $300
+    pos.add("BBB", "catalyst", 10, 100, 101, 120, path=book)   # stop above entry: $0
+    pos.add("MUU", "earnings", 60, 16.52, 12.56, 21.48, path=book)  # not lanes 2+4
+    assert pos.swing_risk(pos.load(book)) == pytest.approx(300)
+
+
+# ---------- monitor ----------
+def book_data():
+    return {"position": [
+        dict(ticker="AAA", lane="pullback", shares=100, entry=50.0, stop=47.0, target=56.0, opened="2026-12-01"),
+        dict(ticker="MUU", lane="earnings", shares=60, entry=16.52, stop=12.56, target=21.48, opened="2026-12-17"),
+    ], "watch": [{"ticker": "MU", "above": 806.0, "note": "MUU recovery level"}]}
+
+
+def test_intraday_alerts_once_per_day():
+    sent = set()
+    a = monitor.intraday_alerts(book_data(), {"AAA": 53.1, "MUU": 14.84, "MU": 807}, CFG, sent)
+    keys = {k for k, _, _ in a}
+    assert keys == {"be:AAA", "watch:MU:above"}
+    assert "move stop to 50.00" in [t for k, t, _ in a if k == "be:AAA"][0]
+    assert monitor.intraday_alerts(book_data(), {"AAA": 53.5, "MU": 810}, CFG, sent) == []
+
+
+def test_near_stop_and_target():
+    a = monitor.intraday_alerts(book_data(), {"AAA": 47.3, "MUU": 21.40}, CFG, set())
+    assert {k for k, _, _ in a} == {"stop:AAA", "target:MUU"}
+
+
+def daily(closes, end=TODAY):
+    idx = pd.bdate_range(end=end, periods=len(closes))
+    return pd.DataFrame({"open": closes, "high": closes, "low": closes, "close": closes,
+                         "volume": [1e6] * len(closes)}, index=idx)
+
+
+def test_evening_pullback_exit_and_time_stop():
+    closes = [60.0] * 60 + [45.0]                     # closes far under the 50 SMA
+    out = monitor.evening_alerts(book_data(), {"AAA": daily(closes), "MUU": daily([14.84] * 61)},
+                                 CFG, TODAY, HOL)
+    titles = [t for t, _ in out]
+    assert any("below 50 SMA" in t for t in titles)
+    assert any("time stop 2026-12-22" in t for t in titles)  # Dec 1 + 15 trading days
+    summary = dict(out)["Evening positions"]
+    assert "MUU (earnings) 60 @ 16.52: close 14.84, P&L $-100.80" in summary
+
+
+def test_local_toml_overrides(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_bytes((scanner.HERE / "config.toml").read_bytes())
+    (tmp_path / "local.toml").write_text('[alerts]\nntfy_topic = "scalps-abc"\n')
+    monkeypatch.setattr(scanner, "HERE", tmp_path)
+    cfg = scanner.load_cfg()
+    assert cfg["alerts"]["ntfy_topic"] == "scalps-abc"
+    assert cfg["alerts"]["ntfy_server"] == "https://ntfy.sh"

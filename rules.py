@@ -34,7 +34,7 @@ def completed(bars: pd.DataFrame, now, minutes=5) -> pd.DataFrame:
     return bars[bars.index + pd.Timedelta(minutes=minutes) <= now]
 
 
-def market_state(bars_by_ticker, now, cfg):
+def market_state(bars_by_ticker, now, cfg, vwaps=None):
     """'risk_on' if SPY and QQQ are both above VWAP and their 9 EMA, 'risk_off' if both below."""
     states = {}
     for t in cfg["market"]["index_etfs"]:
@@ -43,7 +43,7 @@ def market_state(bars_by_ticker, now, cfg):
             return "unknown", states
         done = completed(b, now)
         price = b["close"].iloc[-1]
-        vwap = ind.session_vwap(b).iloc[-1]
+        vwap = (vwaps or {}).get(t) or ind.session_vwap(b).iloc[-1]
         e9 = ind.ema(done["close"], 9).iloc[-1]
         states[t] = dict(price=price, vwap=vwap, ema9=e9)
     above = [s["price"] > s["vwap"] and s["price"] > s["ema9"] for s in states.values()]
@@ -55,8 +55,11 @@ def market_state(bars_by_ticker, now, cfg):
     return "mixed", states
 
 
-def chart_checks(ticker, side, bars, now, cfg):
-    """Everything that needs only bars (no quote). Returns a Result."""
+def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None):
+    """Everything that needs only bars (no quote). Returns a Result.
+
+    vwap_1m: VWAP from 1-minute bars when available (closer to Robinhood/Fidelity
+    than a 5-minute VWAP); falls back to the 5-minute VWAP."""
     s = cfg["scalp"]
     done = completed(bars, now)
     today = bars[bars.index.date == bars.index[-1].date()]  # latest session
@@ -66,7 +69,7 @@ def chart_checks(ticker, side, bars, now, cfg):
         r.musts.append(("data", False, "not enough bars"))
         return r
 
-    vwap = float(ind.session_vwap(bars).iloc[-1])
+    vwap = float(vwap_1m) if vwap_1m else float(ind.session_vwap(bars).iloc[-1])
     e9 = float(ind.ema(done["close"], 9).iloc[-1])
     e20 = float(ind.ema(done["close"], 20).iloc[-1])
     adx = float(ind.adx(done, 14).iloc[-1])
@@ -83,6 +86,9 @@ def chart_checks(ticker, side, bars, now, cfg):
 
     # MUSTs
     pct_above = (price / vwap - 1) * 100
+    if abs(pct_above) < s.get("vwap_close_call_pct", 0.2):
+        r.warnings.append(f"VWAP close call ({pct_above:+.2f}%): confirm price is above VWAP "
+                          "on the Fidelity chart before buying.")
     r.musts.append(("VWAP", price > vwap and pct_above <= s["max_pct_above_vwap"],
                     f"{price:.2f} vs VWAP {vwap:.2f} ({pct_above:+.2f}%)"))
     r.musts.append(("EMA", e9 > e20 and price > e9 and price > e20,

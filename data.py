@@ -65,3 +65,46 @@ def vix_change():
     except Exception as e:
         log.warning("VIX failed: %s", e)
         return None, None
+
+
+def get_daily(tickers, period="1y"):
+    """Daily bars (today's partial bar included during the session)."""
+    return get_bars(tickers, interval="1d", period=period)
+
+
+def get_last_prices(tickers):
+    """{ticker: last price} from 1-minute bars (one batch request)."""
+    bars = get_bars(tickers, interval="1m", period="1d")
+    return {t: float(b["close"].iloc[-1]) for t, b in bars.items()}
+
+
+def next_earnings(ticker):
+    """Next earnings date (datetime.date) or None if Yahoo doesn't know."""
+    import datetime as dt
+    try:
+        cal = yf.Ticker(ticker).calendar
+        dates = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        if not dates:
+            return None
+        today = dt.date.today()
+        future = [d if isinstance(d, dt.date) else d.date() for d in dates]
+        future = [d for d in future if d >= today]
+        return min(future) if future else None
+    except Exception as e:
+        log.warning("earnings lookup failed for %s: %s", ticker, e)
+        return None
+
+
+SECTOR_ETF = {
+    "Technology": "XLK", "Financial Services": "XLF", "Healthcare": "XLV",
+    "Consumer Cyclical": "XLY", "Consumer Defensive": "XLP", "Industrials": "XLI",
+    "Energy": "XLE", "Communication Services": "XLC", "Utilities": "XLU",
+    "Real Estate": "XLRE", "Basic Materials": "XLB",
+}
+
+
+def sector_etf(ticker):
+    try:
+        return SECTOR_ETF.get(yf.Ticker(ticker).info.get("sector"))
+    except Exception:
+        return None

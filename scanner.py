@@ -1,11 +1,18 @@
-"""Lane 1 scalp scanner: every 5 minutes during the session, run the LEDGER.md checks
-and push a full ticket to your phone when something grades >= 8/10 (>= 9/10 after 1:00 CT).
+"""Trading-desk scanner. Runs the LEDGER.md checks for all four lanes and pushes to your
+phone. It never places orders: you execute on Fidelity.
 
-It never places orders. You execute on Fidelity.
-
-  python scanner.py               # run all day (Ctrl+C to stop)
-  python scanner.py --once        # one scan now, print results (works outside hours too)
-  python scanner.py --test-alert  # send a test push to your phone
+  python3 scanner.py                 run all day (Ctrl+C to stop)
+  python3 scanner.py --once          one scalp scan now (prints, no push)
+  python3 scanner.py --pullback      one pullback-swing scan now
+  python3 scanner.py --morning       lane 2 catalyst + lane 3 earnings lists now
+  python3 scanner.py --evening       evening position check now
+  python3 scanner.py --positions     open positions with live P&L
+  python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 [2026-12-17]
+  python3 scanner.py --close MUU
+  python3 scanner.py --watch MU above 806 "MUU recovery level"
+  python3 scanner.py --unwatch MU
+  python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
+  python3 scanner.py --test-alert
 """
 import argparse
 import csv
@@ -18,7 +25,11 @@ import tomllib
 from pathlib import Path
 
 import alerts
+import daily_jobs
 import data
+import indicators as ind
+import monitor
+import positions as pos
 import rules
 
 HERE = Path(__file__).parent
@@ -27,8 +38,16 @@ log = logging.getLogger("scanner")
 
 
 def load_cfg():
+    """config.toml, then local.toml on top (your ntfy topic lives there, so updates
+    that replace config.toml never wipe it)."""
     with open(HERE / "config.toml", "rb") as f:
-        return tomllib.load(f)
+        cfg = tomllib.load(f)
+    local = HERE / "local.toml"
+    if local.exists():
+        with open(local, "rb") as f:
+            for section, values in tomllib.load(f).items():
+                cfg.setdefault(section, {}).update(values)
+    return cfg
 
 
 def hm(s):
@@ -74,12 +93,33 @@ def in_event_quiet(now, cfg):
     return None
 
 
+def one_minute_vwaps(tickers):
+    """Today's VWAP from 1-minute bars (closer to what Fidelity/Robinhood show)."""
+    try:
+        b1 = data.get_bars(tickers, interval="1m", period="1d")
+    except Exception as e:
+        log.warning("1-minute bars failed (%s); using 5-minute VWAP", e)
+        return {}
+    out = {}
+    for t, b in b1.items():
+        today = b[b.index.date == b.index[-1].date()]
+        if not today.empty and today["volume"].sum() > 0:
+            out[t] = float(ind.session_vwap(today).iloc[-1])
+    return out
+
+
+def holidays(cfg):
+    return [dt.date.fromisoformat(d) for d in cfg["schedule"]["closed_days"]]
+
+
 class Scanner:
     def __init__(self, cfg):
         self.cfg = cfg
         self.last_alert = {}        # ticker -> (time, score)
         self.reminded = set()       # dates the flatten reminder went out
         self.data_warned = set()    # dates the no-data warning went out
+        self.done = set()           # (date, job) pairs already run today
+        self.monitor_sent = {}      # date -> set of monitor alert keys
         self.log_path = HERE / "logs" / "scan_log.csv"
         self.log_path.parent.mkdir(exist_ok=True)
 
@@ -96,7 +136,8 @@ class Scanner:
                             "use the chat scan meanwhile.", tags="warning")
                 self.data_warned.add(now.date())
             return []
-        mkt, states = rules.market_state(bars, now, cfg)
+        vwaps = one_minute_vwaps(list(side_of) + cfg["market"]["index_etfs"])
+        mkt, states = rules.market_state(bars, now, cfg, vwaps)
         vix, vix_chg = data.vix_change()
         risk_scale = 0.5 if vix_chg is not None and vix_chg > cfg["market"]["vix_spike_pct"] else 1.0
         log.info("market %s %s | VIX %s (%s%%)%s", mkt,
@@ -111,7 +152,7 @@ class Scanner:
         for t, side in side_of.items():
             if t not in bars:
                 continue
-            r = rules.chart_checks(t, side, bars[t], now, cfg)
+            r = rules.chart_checks(t, side, bars[t], now, cfg, vwaps.get(t))
             if r.musts_pass:  # only spend a quote request on chart passes
                 bid, ask, _ = data.get_quote(t)
                 rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale)
@@ -173,43 +214,172 @@ class Scanner:
         alerts.push(self.cfg, "Claude review: " + title.split(" -")[0], out or "(no reply)",
                     priority="default", tags="robot")
 
+    def _once_today(self, now, job, at: dt.datetime):
+        key = (now.date(), job)
+        if now >= at and key not in self.done:
+            self.done.add(key)
+            return True
+        return False
+
+    def _safe(self, fn, *a):
+        try:
+            fn(*a)
+        except Exception:
+            log.exception("%s failed; will retry next time", getattr(fn, "__name__", fn))
+
     def run_forever(self):
         cfg = self.cfg
         step = cfg["schedule"]["scan_every_minutes"]
-        log.info("scanner started; Ctrl+C to stop")
+        log.info("scanner started (all lanes); Ctrl+C to stop")
         while True:
             now = dt.datetime.now(CT)
             w = windows(now, cfg)
-            if w and w["first_entry"] <= now < w["last_entry"]:
-                quiet = in_event_quiet(now, cfg)
-                if quiet:
-                    log.info("quiet: economic release at %s, no new tickets", quiet)
-                else:
-                    try:
-                        self.scan(now)
-                    except Exception:
-                        log.exception("scan failed; will retry next cycle")
-            if (w and cfg["alerts"]["flatten_reminder"] and now.date() not in self.reminded
-                    and w["flat"] - dt.timedelta(minutes=5) <= now < w["close"]):
-                alerts.push(cfg, f"Flatten scalps by {clock(w['flat'])} CT",
-                            "Sell any open lane 1 scalp now. Swing/earnings positions keep their GTC OCO.",
-                            tags="alarm_clock")
-                self.reminded.add(now.date())
+            if w:
+                at = lambda hhmm: dt.datetime.combine(now.date(), hm(hhmm), tzinfo=CT)
+                if now < w["close"]:
+                    if self._once_today(now, "morning", at(cfg["swing"]["morning_list"])):
+                        self._safe(self.morning_job, now)
+                    passed = [t for t in cfg["pullback"]["scan_times"] if at(t) <= now]
+                    if passed and (now.date(), "pullback " + passed[-1]) not in self.done:
+                        self.done.update((now.date(), "pullback " + t) for t in passed)
+                        self._safe(self.pullback_job, now)
+                if w["first_entry"] <= now < w["last_entry"]:
+                    quiet = in_event_quiet(now, cfg)
+                    if quiet:
+                        log.info("quiet: economic release at %s, no new tickets", quiet)
+                    else:
+                        self._safe(self.scan, now)
+                if w["open"] <= now < w["close"]:
+                    self._safe(self.monitor_job, now)
+                if cfg["alerts"]["flatten_reminder"] and self._once_today(
+                        now, "flatten", w["flat"] - dt.timedelta(minutes=5)) and now < w["close"]:
+                    alerts.push(cfg, f"Flatten scalps by {clock(w['flat'])} CT",
+                                "Sell any open lane 1 scalp now. Swing/earnings positions keep their GTC OCO.",
+                                tags="alarm_clock")
+                ev = w["close"] + dt.timedelta(minutes=cfg["swing"]["evening_check_minutes_after_close"])
+                if self._once_today(now, "evening", ev) and now < ev + dt.timedelta(hours=3):
+                    self._safe(self.evening_job, now)
             time.sleep(self._seconds_to_next(now, step, w))
+
+    # ----- jobs -----
+    def morning_job(self, now, push=True):
+        cands, earn = daily_jobs.morning_lists(self.cfg, now.date())
+        body = ("LANE 2 catalyst candidates (technicals pass; each needs a named catalyst, "
+                "so send this list to Claude to grade):\n" + ("\n".join(cands) or "none") +
+                "\n\nLANE 3 earnings in the next week (uptrend):\n" + ("\n".join(earn) or "none"))
+        log.info("MORNING LISTS\n%s", body)
+        if push:
+            alerts.push(self.cfg, "Morning lists: catalyst + earnings", body, priority="default", tags="sunrise")
+            if self.cfg["claude"]["enabled"] and cands:
+                threading.Thread(target=self._claude_ask, daemon=True, args=(
+                    "Catalyst check", "For each stock below, name a concrete catalyst in the next week "
+                    "(product, guidance, sector news) or say none. One line each, then pick the best one "
+                    "or none.\n\n" + "\n".join(cands))).start()
+
+    def pullback_job(self, now, push=True, watchlist_mode=False):
+        tickets, watch, lines = daily_jobs.pullback_scan(self.cfg, now.date(), holidays(self.cfg), watchlist_mode)
+        for ln in lines:
+            log.info("  %s", ln)
+        for r, title, body in tickets:
+            log.info("PULLBACK TICKET\n%s\n%s", title, body)
+            key = (now.date(), "pb ticket " + r.ticker)
+            if push and key not in self.done:
+                alerts.push(self.cfg, title, body)
+                self.done.add(key)
+        if watch:
+            log.info("PULLBACK WATCH\n%s", "\n".join(watch))
+        if not tickets:
+            log.info("pullback: no ticket")
+        return tickets, watch
+
+    def monitor_job(self, now, push=True):
+        book = pos.load()
+        tickers = sorted(pos.held_tickers(book) | {w["ticker"] for w in book["watch"]})
+        if not tickers:
+            return []
+        prices = data.get_last_prices(tickers)
+        sent = self.monitor_sent.setdefault(now.date(), set()) if push else set()
+        fresh = monitor.intraday_alerts(book, prices, self.cfg, sent)
+        for _, title, body in fresh:
+            log.info("MONITOR %s: %s", title, body)
+            if push:
+                alerts.push(self.cfg, title, body, tags="eyes")
+        return prices
+
+    def evening_job(self, now, push=True):
+        items = daily_jobs.evening(self.cfg, now.date(), holidays(self.cfg))
+        for title, body in items:
+            log.info("EVENING %s\n%s", title, body)
+            if push:
+                alerts.push(self.cfg, title, body, priority="default", tags="crescent_moon")
+        _, watch = self.pullback_job(now, push=False, watchlist_mode=True)
+        if push and watch:
+            alerts.push(self.cfg, "Pullback watchlist for tomorrow", "\n".join(watch),
+                        priority="default", tags="crescent_moon")
+
+    def _claude_ask(self, title, prompt):
+        c = self.cfg["claude"]
+        try:
+            out = subprocess.run(c["command"] + [prompt], capture_output=True, text=True,
+                                 timeout=c["timeout_seconds"] * 2).stdout.strip()
+        except Exception as e:
+            out = f"Claude failed: {e}"
+        alerts.push(self.cfg, "Claude: " + title, out or "(no reply)", priority="default", tags="robot")
 
     @staticmethod
     def _seconds_to_next(now, step, w):
         # wake 20 s after each 5-min boundary so the bar is complete
         nxt = now.replace(second=20, microsecond=0)
         nxt += dt.timedelta(minutes=step - now.minute % step)
-        if not w or now >= w["close"]:
+        if not w or now >= w["close"] + dt.timedelta(minutes=15):   # quiet hours: check every 30 min
             nxt = max(nxt, (now + dt.timedelta(minutes=30)).replace(second=0, microsecond=0))
         return max(5, (nxt - now).total_seconds())
 
 
+def print_positions(s, now):
+    book = pos.load()
+    if not book["position"] and not book["watch"]:
+        print("No positions or watches. Add one with --add / --watch.")
+        return
+    prices = data.get_last_prices(sorted(pos.held_tickers(book) | {w["ticker"] for w in book["watch"]}))
+    for p in book["position"]:
+        px = prices.get(p["ticker"])
+        pnl = f"${(px - p['entry']) * p['shares']:+,.2f}" if px else "?"
+        print(f"{p['ticker']:5s} {p['lane']:9s} {p['shares']} @ {p['entry']:.2f}  now {px or '?'}  P&L {pnl}  "
+              f"stop {p['stop']:.2f} target {p['target']:.2f} opened {p['opened']}")
+    for w in book["watch"]:
+        lvl = f"above {w['above']}" if "above" in w else f"below {w['below']}"
+        print(f"watch {w['ticker']} {lvl} (now {prices.get(w['ticker'], '?')}) {w.get('note', '')}")
+    print(f"Open swing risk lanes 2+4: ${pos.swing_risk(book):,.2f} of ${s.cfg['pullback']['combined_risk_cap']:,.0f}")
+
+
+def vwap_check(tickers):
+    b5 = data.get_bars(tickers)
+    v1 = one_minute_vwaps(tickers)
+    for t in tickers:
+        b = b5.get(t)
+        if b is None:
+            print(t, "no data")
+            continue
+        today = b[b.index.date == b.index[-1].date()]
+        print(f"{t}: price {b['close'].iloc[-1]:.2f} | VWAP 1-min {v1.get(t, float('nan')):.3f} | "
+              f"VWAP 5-min {ind.session_vwap(b).iloc[-1]:.3f} | day volume {int(today['volume'].sum()):,} | "
+              f"first bars {today['volume'].head(3).astype(int).tolist()}")
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--once", action="store_true", help="scan once now and print")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--once", action="store_true", help="one scalp scan now")
+    ap.add_argument("--pullback", action="store_true", help="one pullback scan now")
+    ap.add_argument("--morning", action="store_true", help="catalyst + earnings lists now")
+    ap.add_argument("--evening", action="store_true", help="evening position check now")
+    ap.add_argument("--positions", action="store_true", help="show positions with live P&L")
+    ap.add_argument("--add", nargs="+", metavar="X", help="TICKER LANE SHARES ENTRY STOP TARGET [OPENED]")
+    ap.add_argument("--close", metavar="TICKER")
+    ap.add_argument("--watch", nargs="+", metavar="X", help="TICKER above|below LEVEL [note]")
+    ap.add_argument("--unwatch", metavar="TICKER")
+    ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
+    ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
     ap.add_argument("--test-alert", action="store_true", help="send a test push")
     args = ap.parse_args()
     (HERE / "logs").mkdir(exist_ok=True)
@@ -219,14 +389,45 @@ def main():
     )
     cfg = load_cfg()
     if "CHANGE-ME" in cfg["alerts"]["ntfy_topic"]:
-        log.warning("Set alerts.ntfy_topic in config.toml or you won't get phone alerts.")
+        log.warning("No ntfy topic set: put it in local.toml (see README) or you won't get phone alerts.")
     s = Scanner(cfg)
-    if args.test_alert:
-        alerts.push(cfg, "Scanner test", "If you see this, phone alerts work.")
-    elif args.once:
-        s.scan(dt.datetime.now(CT), push=False)
-    else:
-        s.run_forever()
+    now = dt.datetime.now(CT)
+    try:
+        if args.test_alert:
+            alerts.push(cfg, "Scanner test", "If you see this, phone alerts work.")
+        elif args.once:
+            s.scan(now, push=False)
+        elif args.pullback:
+            s.pullback_job(now, push=args.push)
+        elif args.morning:
+            s.morning_job(now, push=args.push)
+        elif args.evening:
+            s.evening_job(now, push=args.push)
+        elif args.positions:
+            print_positions(s, now)
+        elif args.add:
+            if len(args.add) not in (6, 7):
+                ap.error("--add needs TICKER LANE SHARES ENTRY STOP TARGET [OPENED YYYY-MM-DD]")
+            pos.add(*args.add)
+            print(f"Added {args.add[0].upper()}.")
+            print_positions(s, now)
+        elif args.close:
+            pos.close(args.close)
+            print(f"Closed {args.close.upper()}.")
+        elif args.watch:
+            if len(args.watch) < 3:
+                ap.error("--watch needs TICKER above|below LEVEL [note]")
+            pos.add_watch(args.watch[0], args.watch[1], args.watch[2], " ".join(args.watch[3:]))
+            print(f"Watching {args.watch[0].upper()} {args.watch[1]} {args.watch[2]}.")
+        elif args.unwatch:
+            pos.remove_watch(args.unwatch)
+            print(f"Stopped watching {args.unwatch.upper()}.")
+        elif args.check:
+            vwap_check([t.upper() for t in args.check])
+        else:
+            s.run_forever()
+    except ValueError as e:
+        ap.exit(1, f"error: {e}\n")
 
 
 if __name__ == "__main__":
