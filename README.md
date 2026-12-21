@@ -126,6 +126,37 @@ python3 scanner.py --status
 Shows whether it's running, auto-start, today's schedule, what was sent, live prices and how far
 each holding has moved. Paste the output to Claude if anything looks off.
 
+## Dashboard on your iPhone (works away from home)
+
+A page served by your Mac: scanner status, positions with live P&L and today's move, today's
+alerts with "Copy for Claude" buttons, the morning list with "Mark all checked", and forms for
+skip / add / close. It never places orders. Your Mac must be on and awake for it to load.
+
+1. Install **Tailscale** (free) on the Mac (tailscale.com/download or the Mac App Store) and on
+   your iPhone (App Store). Sign in to both with the same account. This makes a private link
+   between them, so the page works on cellular without being public on the internet.
+2. In the scanner folder:
+   ```
+   bash install_dashboard.sh
+   ```
+   Click **Allow** if macOS asks about incoming connections. It prints two links.
+3. Open the **phone link** in Safari on your iPhone, then Share → **Add to Home Screen**. It now
+   opens like an app. The link carries a private key: don't share it or put it in the chat.
+4. Tapping any ntfy notification now opens the dashboard, and the morning-list notification has
+   a **Mark all checked** button.
+
+If you install Tailscale after the dashboard, run `python3 dashboard.py --setup` and then
+`launchctl kickstart -k gui/$(id -u)/com.tradingdesk.dashboard`.
+
+## VS Code / Antigravity
+
+File → Open Folder → your home folder → `scalp-scanner`. Then **Terminal → Run Task…** has
+one-click buttons: Status check, Open dashboard, Mark checked, Skip, Add/Close a position,
+Update scanner, Watch the log. The terminal inside the editor (Ctrl+`) takes every command here.
+
+Updating from now on: `bash update.sh` (or the **Update scanner** task). It downloads, runs the
+tests, and restarts the scanner and dashboard on the new version.
+
 ## Run any job by hand
 
 ```

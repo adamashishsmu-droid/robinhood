@@ -1,0 +1,91 @@
+import datetime as dt
+import json
+
+import alerts
+import dashboard
+import positions as pos
+import scanner
+
+TODAY = dt.date(2026, 12, 21)
+
+
+class FakeMarket:
+    def get(self, tickers, today):
+        return {"AMAT": 311.66, "SPY": 730.0}, {"AMAT": (328.26, 21.38)}
+
+
+def make_app(tmp_path, monkeypatch):
+    cfg = scanner.load_cfg()
+    cfg["dashboard"] = {"token": "secret-key", "url": "http://my-mac:8765"}
+    monkeypatch.setattr(dashboard, "LOGS", tmp_path)
+    monkeypatch.setattr(alerts, "HISTORY", tmp_path / "alerts.jsonl")
+    p = tmp_path / "positions.toml"
+    pos.add("AMAT", "hold", 15, 401.60, 0, 0, "2026-12-01", path=p)
+    return dashboard.App(cfg, market=FakeMarket(), positions_path=p, today_fn=lambda: TODAY), p
+
+
+def test_needs_key(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    assert app.handle("GET", "/", {}, {}, {})[0] == 403
+    assert app.handle("GET", "/", {"k": "wrong"}, {}, {})[0] == 403
+    status, headers, _ = app.handle("GET", "/", {"k": "secret-key"}, {}, {})
+    assert status == 303 and "k=secret-key" in headers["Set-Cookie"]
+    assert app.handle("GET", "/", {}, {}, {"k": "secret-key"})[0] == 200
+
+
+def test_page_shows_position_and_move(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    alerts.record("Check with Claude: SOXL scalp ~7/10", 'Don\'t buy yet.\nsend: "check SOXL scalp"')
+    _, _, body = app.handle("GET", "/", {}, {}, {"k": "secret-key"})
+    assert "AMAT" in body and "-$1,349.10" in body          # (311.66 - 401.60) * 15 = -89.94 * 15
+    assert "-5.1% · -0.8 ATR" in body
+    assert "check SOXL scalp" in body                     # copy button for the alert
+
+
+def test_buttons_change_positions_file(tmp_path, monkeypatch):
+    app, p = make_app(tmp_path, monkeypatch)
+    ck = {"k": "secret-key"}
+    (tmp_path / "morning_today.json").write_text(json.dumps(
+        {"date": TODAY.isoformat(), "names": ["META", "DIS"], "lane2": ["META 722"], "lane3": []}))
+    s, _, msg = app.handle("POST", "/api/checked-morning", ck, {}, {})   # ntfy action button
+    assert s == 200 and "META" in msg
+    assert pos.checked(pos.load(p), TODAY) == {"META", "DIS"}
+    assert pos.checked(pos.load(p), TODAY + dt.timedelta(days=1)) == set()
+    s, h, _ = app.handle("POST", "/api/skip", {}, {"from": "page", "ticker": "ups", "days": "7"}, ck)
+    assert s == 303 and "Skipping%20UPS" in h["Location"]
+    app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "nvda", "lane": "pullback", "shares": "10",
+                                        "entry": "100", "stop": "95", "target": "110"}, ck)
+    assert "NVDA" in pos.held_tickers(pos.load(p))
+    app.handle("POST", "/api/close", {}, {"from": "page", "ticker": "NVDA"}, ck)
+    assert "NVDA" not in pos.held_tickers(pos.load(p))
+    s, h, _ = app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "x"}, ck)
+    assert "Error" in h["Location"]
+    assert app.handle("POST", "/api/close", {}, {"ticker": "AMAT"}, {})[0] == 403
+
+
+def test_local_toml_section_merge(tmp_path):
+    f = tmp_path / "local.toml"
+    f.write_text('[alerts]\nntfy_topic = "scalps-abc"\n')
+    dashboard.set_local_section("dashboard", {"token": "t1", "port": 8765}, path=f)
+    dashboard.set_local_section("dashboard", {"url": "http://m:8765"}, path=f)
+    import tomllib
+    d = tomllib.loads(f.read_text())
+    assert d["alerts"]["ntfy_topic"] == "scalps-abc"
+    assert d["dashboard"] == {"token": "t1", "port": 8765, "url": "http://m:8765"}
+
+
+def test_push_adds_click_link(monkeypatch, tmp_path):
+    sent = {}
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return b""
+    monkeypatch.setattr(alerts, "HISTORY", tmp_path / "a.jsonl")
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", lambda req, timeout: sent.update(req.headers) or Resp())
+    cfg = {"alerts": {"ntfy_server": "https://ntfy.sh", "ntfy_topic": "t"},
+           "dashboard": {"url": "http://m:8765", "token": "abc"}}
+    alerts.push(cfg, "Hi", "body", actions=["http, Mark all checked, http://m:8765/api/x?k=abc, method=POST"])
+    assert sent["Click"] == "http://m:8765?k=abc"
+    assert sent["Actions"].startswith("http, Mark all checked")
+    assert alerts.today_alerts(tmp_path / "a.jsonl")[0]["title"] == "Hi"

@@ -21,6 +21,7 @@ phone. It never places orders: you execute on Fidelity.
 """
 import argparse
 import csv
+import json
 import os
 import datetime as dt
 import logging
@@ -330,13 +331,25 @@ class Scanner:
         if not cands and not earn:
             log.info("MORNING LISTS: nothing new (names Claude already checked are left out)")
             return
+        names = sorted({ln.split()[0] for ln in cands + earn if ln.strip()})
         body = ("LANE 2 catalyst candidates (technicals pass; each needs a named catalyst, "
                 "so send this list to Claude to grade):\n" + ("\n".join(cands) or "none") +
                 "\n\nLANE 3 earnings in the next week (uptrend):\n" + ("\n".join(earn) or "none") +
-                "\n\nAfter Claude checks them, paste the --checked command it gives you so they stop coming back.")
+                "\n\nAfter Claude checks them, tap Mark all checked (or run "
+                f"python3 scanner.py --checked {' '.join(names)}) so they stop coming back today.")
         log.info("MORNING LISTS\n%s", body)
+        try:
+            (HERE / "logs" / "morning_today.json").write_text(json.dumps(
+                {"date": now.date().isoformat(), "names": names, "lane2": cands, "lane3": earn}))
+        except OSError:
+            pass
         if push:
-            alerts.push(self.cfg, "Morning lists: catalyst + earnings", body, priority="default", tags="sunrise")
+            acts = []
+            link = alerts.dashboard_link(self.cfg, "/api/checked-morning")
+            if link:
+                acts.append(f"http, Mark all checked, {link}, method=POST, clear=true")
+            alerts.push(self.cfg, "Morning lists: catalyst + earnings", body, priority="default",
+                        tags="sunrise", actions=acts)
             if self.cfg["claude"]["enabled"] and cands:
                 threading.Thread(target=self._claude_ask, daemon=True, args=(
                     "Catalyst check", "For each stock below, name a concrete catalyst in the next week "
