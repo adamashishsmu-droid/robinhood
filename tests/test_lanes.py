@@ -161,11 +161,11 @@ def test_skip_hides_ticker_until_expiry(tmp_path):
 
 def test_checked_names_hidden_from_morning_list(tmp_path):
     p = tmp_path / "positions.toml"
-    until = pos.add_checked(["dis", "csco"], 5, TODAY, path=p)
-    assert until == dt.date(2026, 12, 26)
+    until = pos.add_checked(["dis", "csco"], today=TODAY, path=p)     # default: today only
+    assert until == TODAY
     book = pos.load(p)
     assert pos.checked(book, TODAY) == {"DIS", "CSCO"}
-    assert pos.checked(book, dt.date(2026, 12, 27)) == set()
+    assert pos.checked(book, dt.date(2026, 12, 22)) == set()
     pos.remove_checked(path=p)
     assert pos.checked(pos.load(p), TODAY) == set()
 

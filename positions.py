@@ -114,9 +114,9 @@ def skipped(data, today=None):
     return {k["ticker"] for k in data.get("skip", []) if dt.date.fromisoformat(k["until"]) >= today}
 
 
-def add_checked(tickers, days=5, today=None, path=PATH):
+def add_checked(tickers, days=0, today=None, path=PATH):
     """Names Claude already reviewed from the morning lists: leave them out of that push
-    for `days` calendar days. They still count for the pullback scans."""
+    through today plus `days` more calendar days. They still count for the pullback scans."""
     today = today or dt.date.today()
     names = {t.upper() for t in tickers}
     data = load(path)

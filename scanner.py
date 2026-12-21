@@ -13,7 +13,7 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --unwatch MU
   python3 scanner.py --skip UPS [DAYS]  stop alerting on a ticker you passed on (default 7 days)
   python3 scanner.py --unskip UPS
-  python3 scanner.py --checked DIS CSCO   morning-list names Claude already checked (hidden 5 days)
+  python3 scanner.py --checked DIS CSCO   morning-list names Claude already checked (hidden today)
   python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
   python3 scanner.py --test-alert
   python3 scanner.py --status        is everything running? (paste the output to Claude)
@@ -551,8 +551,8 @@ def main():
     ap.add_argument("--skip", nargs="+", metavar="X", help="TICKER [DAYS]: stop alerting on it (default 7 days)")
     ap.add_argument("--unskip", metavar="TICKER")
     ap.add_argument("--checked", nargs="+", metavar="TICKER",
-                    help="names Claude already reviewed from the morning lists; hidden 5 days (add --days N)")
-    ap.add_argument("--days", type=int, default=5, help="with --checked")
+                    help="names Claude already reviewed from the morning lists; hidden for the rest of today (add --days N for longer)")
+    ap.add_argument("--days", type=int, default=0, help="with --checked: extra days to hide (0 = today only)")
     ap.add_argument("--unchecked", action="store_true", help="clear the --checked list")
     ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
     ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
@@ -608,8 +608,9 @@ def main():
             print(f"Skipping {args.skip[0].upper()} through {until:%a %b %d}. Undo with --unskip {args.skip[0].upper()}.")
         elif args.checked:
             until = pos.add_checked(args.checked, args.days, now.date())
-            print(f"Got it: {', '.join(t.upper() for t in args.checked)} won't be in the morning lists "
-                  f"through {until:%a %b %d}. New names will still alert.")
+            names = ", ".join(t.upper() for t in args.checked)
+            when = "for the rest of today" if until == now.date() else f"through {until:%a %b %d}"
+            print(f"Got it: {names} won't be in the morning lists {when}. New names will still alert.")
         elif args.unchecked:
             pos.remove_checked()
             print("Cleared: every name can show up in the morning lists again.")

@@ -105,7 +105,7 @@ When you send the 8:40 lists to Claude, it replies with a line like this. Paste 
 python3 scanner.py --checked DIS CSCO FTNT PANW IBM MCD ANET V
 ```
 
-Those names stay out of the morning push for 5 days (`--days 10` for longer). If nothing new
+Those names stay out of the morning push for the rest of the day and come back tomorrow (`--days 5` hides them 5 more days). If nothing new
 qualifies, the morning push doesn't go out at all. `--unchecked` clears the list. Restarting the
 scanner no longer re-sends anything it already sent today.
 
