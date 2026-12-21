@@ -17,18 +17,18 @@ class FakeClock:
         self.t += dt.timedelta(seconds=secs)
 
 
-def stubbed(clock):
-    s = scanner.Scanner(CFG)
+def stubbed(clock, tmp):
+    s = scanner.Scanner(CFG, done_path=tmp / "done.txt")
     ran = []
     for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job"):
         setattr(s, job, lambda now, *a, _j=job, **k: ran.append((_j, now)))
     return s, ran
 
 
-def test_until_evening_stops_after_evening_check(monkeypatch):
+def test_until_evening_stops_after_evening_check(monkeypatch, tmp_path):
     monkeypatch.setattr(scanner.alerts, "push", lambda *a, **k: None)
     clock = FakeClock(dt.datetime(2026, 12, 22, 8, 25, tzinfo=CT))
-    s, ran = stubbed(clock)
+    s, ran = stubbed(clock, tmp_path)
     assert s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep) == "done"
     names = [j for j, _ in ran]
     assert "morning_job" in names and names[-1] == "evening_job"
@@ -36,16 +36,16 @@ def test_until_evening_stops_after_evening_check(monkeypatch):
     assert clock.t < dt.datetime(2026, 12, 22, 15, 20, tzinfo=CT)
 
 
-def test_until_evening_exits_on_closed_day():
+def test_until_evening_exits_on_closed_day(tmp_path):
     clock = FakeClock(dt.datetime(2026, 12, 25, 8, 35, tzinfo=CT))   # Christmas
-    s, ran = stubbed(clock)
+    s, ran = stubbed(clock, tmp_path)
     assert s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep) == "closed"
     assert ran == []
 
 
-def test_late_start_still_stops():
+def test_late_start_still_stops(tmp_path):
     clock = FakeClock(dt.datetime(2026, 12, 22, 19, 0, tzinfo=CT))
-    s, ran = stubbed(clock)
+    s, ran = stubbed(clock, tmp_path)
     assert s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep) == "done"
 
 
@@ -58,3 +58,12 @@ def test_lock_blocks_second_copy(tmp_path):
     first.close()
     third, _ = scanner.acquire_lock(p)
     assert third
+
+
+def test_done_survives_restart(tmp_path):
+    p = tmp_path / "done.txt"
+    today = dt.date(2026, 12, 21)
+    d = scanner.DoneToday(p, today)
+    d.add((today, "morning"))
+    assert (today, "morning") in scanner.DoneToday(p, today)          # restart same day: remembered
+    assert len(scanner.DoneToday(p, dt.date(2026, 12, 22))) == 0      # next day: fresh

@@ -91,7 +91,7 @@ def pullback_scan(cfg, today, holidays=(), watchlist_mode=False):
 def morning_lists(cfg, today):
     """Lane 2 candidates (technicals pass, catalyst unchecked) and lane 3 upcoming earnings."""
     book = pos.load()
-    names = _universe(cfg, pos.held_tickers(book) | pos.skipped(book, today))
+    names = _universe(cfg, pos.held_tickers(book) | pos.skipped(book, today) | pos.checked(book, today))
     daily = data.get_daily(names)
     cands, earn_list = [], []
     for t in names:

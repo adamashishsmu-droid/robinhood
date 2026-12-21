@@ -14,12 +14,13 @@ LANES = ("scalp", "catalyst", "earnings", "pullback", "hold")
 
 def load(path=PATH):
     if not path.exists():
-        return {"position": [], "watch": [], "skip": []}
+        return {"position": [], "watch": [], "skip": [], "checked": []}
     with open(path, "rb") as f:
         data = tomllib.load(f)
     data.setdefault("position", [])
     data.setdefault("watch", [])
     data.setdefault("skip", [])
+    data.setdefault("checked", [])
     return data
 
 
@@ -33,7 +34,7 @@ def _val(v):
 
 def save(data, path=PATH):
     out = ["# Open positions and price watches. Use scanner.py --add / --close to change.", ""]
-    for kind in ("position", "watch", "skip"):
+    for kind in ("position", "watch", "skip", "checked"):
         for item in data.get(kind, []):
             out.append(f"[[{kind}]]")
             out += [f"{k} = {_val(v)}" for k, v in item.items()]
@@ -111,3 +112,27 @@ def remove_skip(ticker, path=PATH):
 def skipped(data, today=None):
     today = today or dt.date.today()
     return {k["ticker"] for k in data.get("skip", []) if dt.date.fromisoformat(k["until"]) >= today}
+
+
+def add_checked(tickers, days=5, today=None, path=PATH):
+    """Names Claude already reviewed from the morning lists: leave them out of that push
+    for `days` calendar days. They still count for the pullback scans."""
+    today = today or dt.date.today()
+    names = {t.upper() for t in tickers}
+    data = load(path)
+    data["checked"] = [k for k in data["checked"] if k["ticker"] not in names]
+    until = (today + dt.timedelta(days=int(days))).isoformat()
+    data["checked"] += [{"ticker": t, "until": until} for t in sorted(names)]
+    save(data, path)
+    return dt.date.fromisoformat(until)
+
+
+def remove_checked(path=PATH):
+    data = load(path)
+    data["checked"] = []
+    save(data, path)
+
+
+def checked(data, today=None):
+    today = today or dt.date.today()
+    return {k["ticker"] for k in data.get("checked", []) if dt.date.fromisoformat(k["until"]) >= today}

@@ -13,6 +13,7 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --unwatch MU
   python3 scanner.py --skip UPS [DAYS]  stop alerting on a ticker you passed on (default 7 days)
   python3 scanner.py --unskip UPS
+  python3 scanner.py --checked DIS CSCO   morning-list names Claude already checked (hidden 5 days)
   python3 scanner.py --check SOXL SQQQ   VWAP data check vs your broker
   python3 scanner.py --test-alert
   python3 scanner.py --until-evening   run today, stop after the 3:10 evening check
@@ -117,13 +118,45 @@ def holidays(cfg):
     return [dt.date.fromisoformat(d) for d in cfg["schedule"]["closed_days"]]
 
 
+class DoneToday(set):
+    """The once-a-day jobs already run, saved to disk so restarting the scanner
+    doesn't re-send the morning lists, pullback tickets, etc."""
+    def __init__(self, path, today=None):
+        super().__init__()
+        self.path = Path(path)
+        today = (today or dt.date.today()).isoformat()
+        try:
+            for ln in self.path.read_text().splitlines():
+                d, _, job = ln.partition("|")
+                if d == today:
+                    super().add((dt.date.fromisoformat(d), job))
+        except (OSError, ValueError):
+            pass
+
+    def _save(self):
+        try:
+            newest = max((d for d, _ in self), default=None)
+            self.path.parent.mkdir(exist_ok=True)
+            self.path.write_text("".join(f"{d.isoformat()}|{j}\n" for d, j in sorted(self) if d == newest))
+        except OSError:
+            log.warning("couldn't save %s", self.path)
+
+    def add(self, key):
+        super().add(key)
+        self._save()
+
+    def update(self, *keys):
+        super().update(*keys)
+        self._save()
+
+
 class Scanner:
-    def __init__(self, cfg):
+    def __init__(self, cfg, done_path=None):
         self.cfg = cfg
         self.last_alert = {}        # ticker -> (time, score)
         self.reminded = set()       # dates the flatten reminder went out
         self.data_warned = set()    # dates the no-data warning went out
-        self.done = set()           # (date, job) pairs already run today
+        self.done = DoneToday(done_path or HERE / "logs" / "done_today.txt")   # (date, job) pairs already run today
         self.monitor_sent = {}      # date -> set of monitor alert keys
         self.log_path = HERE / "logs" / "scan_log.csv"
         self.log_path.parent.mkdir(exist_ok=True)
@@ -292,9 +325,13 @@ class Scanner:
     # ----- jobs -----
     def morning_job(self, now, push=True):
         cands, earn = daily_jobs.morning_lists(self.cfg, now.date())
+        if not cands and not earn:
+            log.info("MORNING LISTS: nothing new (names Claude already checked are left out)")
+            return
         body = ("LANE 2 catalyst candidates (technicals pass; each needs a named catalyst, "
                 "so send this list to Claude to grade):\n" + ("\n".join(cands) or "none") +
-                "\n\nLANE 3 earnings in the next week (uptrend):\n" + ("\n".join(earn) or "none"))
+                "\n\nLANE 3 earnings in the next week (uptrend):\n" + ("\n".join(earn) or "none") +
+                "\n\nAfter Claude checks them, paste the --checked command it gives you so they stop coming back.")
         log.info("MORNING LISTS\n%s", body)
         if push:
             alerts.push(self.cfg, "Morning lists: catalyst + earnings", body, priority="default", tags="sunrise")
@@ -443,6 +480,10 @@ def main():
     ap.add_argument("--unwatch", metavar="TICKER")
     ap.add_argument("--skip", nargs="+", metavar="X", help="TICKER [DAYS]: stop alerting on it (default 7 days)")
     ap.add_argument("--unskip", metavar="TICKER")
+    ap.add_argument("--checked", nargs="+", metavar="TICKER",
+                    help="names Claude already reviewed from the morning lists; hidden 5 days (add --days N)")
+    ap.add_argument("--days", type=int, default=5, help="with --checked")
+    ap.add_argument("--unchecked", action="store_true", help="clear the --checked list")
     ap.add_argument("--check", nargs="+", metavar="TICKER", help="VWAP data check")
     ap.add_argument("--push", action="store_true", help="with --pullback/--morning/--evening: also push")
     ap.add_argument("--test-alert", action="store_true", help="send a test push")
@@ -492,6 +533,13 @@ def main():
         elif args.skip:
             until = pos.add_skip(args.skip[0], args.skip[1] if len(args.skip) > 1 else 7, now.date())
             print(f"Skipping {args.skip[0].upper()} through {until:%a %b %d}. Undo with --unskip {args.skip[0].upper()}.")
+        elif args.checked:
+            until = pos.add_checked(args.checked, args.days, now.date())
+            print(f"Got it: {', '.join(t.upper() for t in args.checked)} won't be in the morning lists "
+                  f"through {until:%a %b %d}. New names will still alert.")
+        elif args.unchecked:
+            pos.remove_checked()
+            print("Cleared: every name can show up in the morning lists again.")
         elif args.unskip:
             pos.remove_skip(args.unskip)
             print(f"{args.unskip.upper()} is back in the scans.")

@@ -97,6 +97,18 @@ python3 scanner.py --skip UPS 14     # or pick the number of days
 python3 scanner.py --unskip UPS      # bring it back early
 ```
 
+### After Claude checks the morning lists
+
+When you send the 8:40 lists to Claude, it replies with a line like this. Paste it into Terminal:
+
+```
+python3 scanner.py --checked DIS CSCO FTNT PANW IBM MCD ANET V
+```
+
+Those names stay out of the morning push for 5 days (`--days 10` for longer). If nothing new
+qualifies, the morning push doesn't go out at all. `--unchecked` clears the list. Restarting the
+scanner no longer re-sends anything it already sent today.
+
 ## Run any job by hand
 
 ```
