@@ -519,16 +519,15 @@ def status(s, now):
             up = False
         print(ok(up) + "Dashboard: " + ("answering on this Mac" if up else
               "NOT answering: launchctl kickstart -k gui/$(id -u)/com.tradingdesk.dashboard"))
-        print(ok(bool(d.get("url"))) + "Phone address: " + (
-            d["url"] + " (via Tailscale)" if d.get("url") else
-            "not set: open Tailscale, sign in, then python3 dashboard.py --setup"))
+        print(("OK Phone address: " + d["url"] + " (via Tailscale)") if d.get("url") else
+              "-- Dashboard is laptop-only (python3 dashboard.py --open). Phone access is optional: see README")
         if d.get("url") and platform.system() == "Darwin":
             ts = subprocess.run(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "status"],
                                 capture_output=True, text=True)
             print(ok(ts.returncode == 0) + "Tailscale on this Mac: " + (
                 "connected" if ts.returncode == 0 else "not connected: open the Tailscale app and sign in"))
-        print(ok(True) + "Notifications open the dashboard when tapped" if d.get("url") else
-              "-- Notifications don't link to the dashboard yet (needs the phone address)")
+        if d.get("url"):
+            print("OK Notifications open the dashboard when tapped")
     logf = HERE / "logs" / "scanner.log"
     if logf.exists():
         last = logf.read_text(errors="replace").rstrip().splitlines()[-1:]

@@ -31,7 +31,6 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 sleep 2
 echo
 echo "Dashboard is running and will start by itself whenever you log in."
-echo "If macOS asks whether Python may accept incoming connections, click Allow."
 echo
 "$PY" dashboard.py --link
 echo

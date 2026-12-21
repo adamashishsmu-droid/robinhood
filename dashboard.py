@@ -445,7 +445,7 @@ def setup(url=None):
     set_local_section("dashboard", values)
     cfg = load_cfg()
     if not cfg["dashboard"].get("url"):
-        print("Tailscale not found yet, so only the Mac link works. Install Tailscale on this Mac and your "
+        print("Laptop-only dashboard (no Tailscale found). Phone access later: install Tailscale on the Mac and "
               "iPhone, sign in to both, then run:  python3 dashboard.py --setup")
     print("\n".join(links(cfg)))
 
@@ -470,8 +470,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         handlers=[logging.StreamHandler(), logging.FileHandler(LOGS / "dashboard.log")])
     port = cfg["dashboard"].get("port", DEFAULT_PORT)
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(App(cfg)))
-    log.info("dashboard on port %s (Ctrl+C to stop)", port)
+    # laptop-only unless a phone address (Tailscale) is set up
+    host = "0.0.0.0" if cfg["dashboard"].get("url") else "127.0.0.1"
+    server = ThreadingHTTPServer((host, port), make_handler(App(cfg)))
+    log.info("dashboard on %s:%s (Ctrl+C to stop)", "all networks" if host == "0.0.0.0" else "this Mac only", port)
     for ln in links(cfg):
         log.info(ln)
     server.serve_forever()
