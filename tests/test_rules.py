@@ -109,3 +109,23 @@ def test_heads_up_mode_is_looser_and_short():
     assert "Don't buy yet" in body and 'send: "check T scalp"' in body
     assert rules.needed_score(now, CFG, heads_up=True) == 7
     assert rules.needed_score(now.replace(hour=13), CFG, heads_up=True) == 8
+
+
+def _spread_ok(price, bid, ask):
+    r = rules.Result("T", "bull", price)
+    r.musts.append(("chart", True, ""))
+    r.stats.update(recent_low=price * 0.99, prior_low=price * 0.98, atr=price * 0.01)
+    rules.apply_quote_and_ticket(r, bid, ask, "risk_on", dt.datetime(2026, 12, 22, 10, 0, tzinfo=CT), CFG)
+    return dict((n, p) for n, p, _ in r.musts)["Spread"], r
+
+
+def test_two_cent_spread_ok_under_50():
+    assert _spread_ok(38.80, 38.79, 38.81)[0]            # 2c = 0.052%: passes under $50
+    assert not _spread_ok(38.80, 38.78, 38.81)[0]        # 3c fails
+    assert not _spread_ok(12.00, 11.97, 12.00)[0]        # 3c on $12 = 0.25%: fails
+
+
+def test_stale_ask_prices_off_last_trade():
+    ok, r = _spread_ok(11.08, 10.75, 10.76)               # MSTZ Dec 22: Yahoo ask 10.76, last 11.08
+    assert r.ticket and r.ticket["entry"] == round(11.08 + CFG["scalp"]["entry_cushion"], 2)
+    assert any("stale" in w for w in r.warnings)

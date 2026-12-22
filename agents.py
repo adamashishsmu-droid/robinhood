@@ -264,14 +264,19 @@ JSON: {{"catalyst": str or null, "catalyst_date": str or null, "earnings_date": 
 
 def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score):
     return f"""You are the orchestrator. Decide GO or NO for {ticker} ({lane}) at {now:%H:%M} CT.
-Hard rules: GO only if every MUST passed, score >= {min_score}, no risk problems, and no red flag that
-breaks a rule (lane 2 also needs a real upcoming catalyst). Otherwise NO. Don't round a 7 up to an 8.
+The desk's rule: every MUST passed + score >= {min_score} + no risk problems = GO. Follow it mechanically.
+NO only when a MUST failed, the score is below {min_score} (don't round a 7 up to an 8), the risk manager
+lists a problem, or a red flag breaks a written rule: earnings inside the lane's buffer, a trading halt,
+an offering, an economic release within the next hour, or (lane 2) no real catalyst within about a week.
+Softer worries (setup looks marginal, momentum fading, modest volume, small scalp target) are NOT a reason
+for NO: give GO and mention them in the reason so the trader can weigh them.
 
 Verifier (Robinhood data): {json.dumps(verifier)}
 News & catalyst: {json.dumps(news)}
 Risk manager (exact math, trust these numbers): ticket={json.dumps(ticket)} problems={json.dumps(problems)}
 
-JSON: {{"verdict": "GO"|"NO", "score": int, "reason": "one or two short sentences a trader can act on"}}"""
+JSON: {{"verdict": "GO"|"NO", "score": int, "rule_broken": "the written rule that failed, or null",
+ "reason": "one or two short sentences a trader can act on"}}"""
 
 
 def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None):
@@ -299,10 +304,16 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
                    a.get("model", "sonnet"), a.get("timeout_seconds", 240))
     verdict = str(final.get("verdict", "NO")).upper()
     score = int(final.get("score", verifier.get("score", 0)) or 0)
+    rules_met = bool(verifier.get("musts_pass")) and score >= min_score and not problems and bool(ticket)
     # code has the last word on hard rules, whatever the model said
-    if verdict == "GO" and (not verifier.get("musts_pass") or score < min_score or problems or not ticket):
+    if verdict == "GO" and not rules_met:
         verdict = "NO"
         final["reason"] = (final.get("reason", "") + " (overruled: a hard rule failed)").strip()
+    # and on the 8/10 rule: rules met and no written rule named as broken = GO (lane 2's catalyst stays judgment)
+    elif verdict == "NO" and rules_met and lane != "catalyst" and not final.get("rule_broken"):
+        verdict = "GO"
+        final["reason"] = (final.get("reason", "") + " (GO by the 8/10 rule: every MUST passed, no rule broken; "
+                           "the concerns above are notes)").strip()
     out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, verifier=verifier, news=news, time=now.isoformat(),
                scanner_score=scanner_score)

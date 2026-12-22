@@ -48,7 +48,9 @@ target_pct = 1.2
 entry_cushion = 0.05             # marketable limit = ask + this
 max_pct_above_vwap = 5.0
 min_adx = 20.0
-max_spread_pct = 0.05            # or 1 cent
+max_spread_pct = 0.05            # or 1 cent (2 cents under $50, below)
+max_spread_cents_under_50 = 2    # stocks under $50 pass the spread MUST at 2 cents
+stale_ask_pct = 0.5              # a Yahoo ask this far from the last trade is stale; price off the last trade
 min_bar_shares = 100000
 min_bar_dollars = 3000000
 rsi_low = 50

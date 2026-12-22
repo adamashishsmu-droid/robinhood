@@ -122,15 +122,19 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, l
     if bid and ask and ask > bid:
         spread = ask - bid
         spread_pct = spread / ask * 100
-        ok = spread_pct <= s["max_spread_pct"] or spread <= 0.0101
+        cents = s.get("max_spread_cents_under_50", 1) if r.price < 50 else 1
+        ok = spread_pct <= s["max_spread_pct"] or spread <= cents / 100 + 0.0001
         if loose:
             r.warnings.append(f"Spread {spread*100:.0f}c ({spread_pct:.3f}%) per Yahoo")
         else:
             r.musts.append(("Spread", ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"))
+        if abs(ask / r.price - 1) * 100 > s.get("stale_ask_pct", 0.5):
+            r.warnings.append(f"Yahoo ask {ask:.2f} is stale (last trade {r.price:.2f}): entry priced off the last trade")
+            ask = r.price
     else:
         ask = r.price
         r.warnings.append("No live bid/ask from Yahoo: check the spread on Fidelity "
-                          f"(must be <= {s['max_spread_pct']}% or 1c) before buying.")
+                          f"(must be <= {s['max_spread_pct']}%, or 1c; 2c under $50) before buying.")
     if not r.musts_pass:
         return r
 

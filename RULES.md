@@ -11,7 +11,7 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - MUST: price above VWAP and no more than 5% above it.
 - MUST: 9 EMA above 20 EMA, price above both.
 - MUST: ADX(14) at least 20.
-- MUST: spread at most 0.05% or 1 cent; 5-min bar at least 100k shares or $3M.
+- MUST: spread at most 0.05% or 1 cent (2 cents for stocks under $50); 5-min bar at least 100k shares or $3M.
 - GRADE: RSI 50-72.
 - GRADE: relative volume at least 1.2x.
 - GRADE: MACD histogram positive and not shrinking for 3 bars.

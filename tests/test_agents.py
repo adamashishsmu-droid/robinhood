@@ -262,3 +262,25 @@ def test_heartbeat_only_when_configured(monkeypatch):
     import time
     time.sleep(0.2)
     assert hits == ["https://hc-ping.com/abc"]
+
+
+def test_rules_met_no_becomes_go(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)
+    assert v["verdict"] == "GO" and "8/10 rule" in v["reason"]
+
+
+def test_named_rule_break_keeps_no(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    base = fake_runner("NO", score=8)
+
+    def run(prompt, tools, model, timeout, builtin=""):
+        out = base(prompt, tools, model, timeout, builtin)
+        if tools == []:
+            out["rule_broken"] = "economic release within the hour"
+        return out
+    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY)["verdict"] == "NO"
+    # lane 2 catalyst stays a judgment call: no automatic GO
+    assert agents.review(CFG, "UPS", "catalyst", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)["verdict"] == "NO"
+    # a 7 is never turned into a GO
+    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO", score=7), book=EMPTY)["verdict"] == "NO"
