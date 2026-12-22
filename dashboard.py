@@ -141,6 +141,75 @@ class Market:
         return self._vix
 
 
+def _inline(s):
+    """Escape, then allow **bold** and `code` from markdown."""
+    s = html.escape(s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+
+
+def _md_block(lines):
+    """Small markdown renderer for the ledger: tables, bullet lists, paragraphs."""
+    out, i = [], 0
+    while i < len(lines):
+        ln = lines[i].rstrip()
+        if ln.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].lstrip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                head = "".join(f"<th>{_inline(c)}</th>" for c in rows[0])
+                body = "".join("<tr>" + "".join(f"<td>{_inline(c)}</td>" for c in r) + "</tr>" for r in rows[1:])
+                out.append(f"<div class=table-wrap><table class=ledger><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
+            continue
+        if ln.startswith("- "):
+            items = []
+            while i < len(lines) and lines[i].startswith("- "):
+                items.append(f"<li>{_inline(lines[i][2:].strip())}</li>")
+                i += 1
+            out.append(f"<ul class=rules>{''.join(items)}</ul>")
+            continue
+        if ln.strip():
+            out.append(f"<p>{_inline(ln.strip())}</p>")
+        i += 1
+    return "".join(out)
+
+
+def ledger_html(path=None):
+    """LEDGER.md (private, on this Mac only) as tap-to-open cards. Open positions and the
+    latest day start open."""
+    try:
+        text = Path(path or HERE / "LEDGER.md").read_text()
+    except OSError:
+        return "<div class='card empty'>No LEDGER.md in the scanner folder yet.</div>"
+    intro, sections, cur = [], [], None
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            cur = [ln[3:].strip(), []]
+            sections.append(cur)
+        elif ln.startswith("# "):
+            continue
+        elif cur is None:
+            intro.append(ln)
+        else:
+            cur[1].append(ln)
+    is_day = lambda t: bool(re.match(r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d", t))
+    days = [s for s in sections if is_day(s[0])]
+    latest = days[-1][0] if days else None
+    out = [f"<div class=sub>{_md_block(intro)}</div>"] if any(l.strip() for l in intro) else []
+    # newest day first, then the rest in file order
+    ordered = [s for s in sections if not is_day(s[0])][:2] + days[::-1] + [s for s in sections if not is_day(s[0])][2:]
+    for title, body in ordered:
+        open_ = title.lower().startswith("open positions") or title == latest
+        attr = " open" if open_ else ""
+        out.append(f"<details class='card ledger-sec{' auto' if open_ else ''}'{attr}><summary><b>{html.escape(title)}</b></summary>"
+                   f"{_md_block(body)}</details>")
+    return "".join(out)
+
+
 def rules_html(path=None):
     """RULES.md as one tap-to-open card per section."""
     e = html.escape
@@ -459,6 +528,8 @@ class App:
   {pos_html}
   <h2>Today's alerts</h2>
   <div class=alerts>{alerts_html}</div>
+  <h2>Ledger <span class=sub>LEDGER.md · private, this Mac only</span></h2>
+  {ledger_html()}
   <h2>Lane rules</h2>
   {rules_html()}
 </main>
@@ -503,7 +574,7 @@ function copyText(btn, text) {{
 setInterval(() => {{
   const a = document.activeElement;
   if (a && (a.tagName === 'INPUT' || a.tagName === 'SELECT')) return;
-  if (document.querySelector('details[open]')) return;
+  if (document.querySelector('details[open]:not(.auto)')) return;
   location.replace('/');
 }}, 60000);
 if (location.search.includes('msg=')) history.replaceState(null, '', '/');
@@ -591,7 +662,11 @@ input:focus,select:focus{outline:2px solid color-mix(in srgb,var(--accent) 45%,t
 .inline-form{display:flex;gap:6px;margin-bottom:6px} .inline-form .days{width:64px;flex:none}
 .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
 .flash{background:var(--accent);color:var(--on-accent);border-radius:12px;padding:10px 14px;margin:0 0 12px;font-weight:500}
-details.card summary{cursor:pointer} ul.rules{margin:10px 0 0;padding-left:18px} ul.rules li{margin:5px 0}
+details.card summary{cursor:pointer} .ledger-sec p{margin:8px 0}
+.table-wrap{overflow-x:auto;margin:10px 0} table.ledger{border-collapse:collapse;width:100%;font-size:12.5px}
+table.ledger th{text-align:left;font-weight:600;color:var(--muted);border-bottom:1px solid var(--line);padding:6px 8px;white-space:nowrap}
+table.ledger td{border-bottom:1px solid var(--line);padding:6px 8px;vertical-align:top}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--card2);padding:1px 4px;border-radius:4px} ul.rules{margin:10px 0 0;padding-left:18px} ul.rules li{margin:5px 0}
 .tag{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;border-radius:5px;padding:1px 6px;border:1px solid var(--line);color:var(--muted)}
 .tag.must{color:var(--down);border-color:color-mix(in srgb,var(--down) 50%,transparent)} .tag.grade{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,transparent)}
 @media (max-width:860px){.grid{grid-template-columns:1fr;gap:0} .tiles{grid-template-columns:repeat(2,1fr)} .tile:first-child{grid-column:span 2}}

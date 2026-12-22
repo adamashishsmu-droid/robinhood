@@ -99,3 +99,16 @@ def test_rules_section(tmp_path, monkeypatch):
     _, _, body = app.handle("GET", "/", {}, {}, {"k": "secret-key"})
     assert "Lane rules" in body and "Lane 4: Pullback swing" in body
     assert "<span class='tag must'>MUST</span> 20 SMA above a rising 50 SMA." in body
+
+
+def test_ledger_section(tmp_path):
+    f = tmp_path / "LEDGER.md"
+    f.write_text("# Trading ledger\n\nPrivate note.\n\n## Open positions\n\n| Ticker | Entry |\n|---|---|\n"
+                 "| MUU | 16.52 |\n\n## Dec 20, 2026\n\n- old day\n\n## Dec 21, 2026\n\n- **UPS** skipped <script>\n")
+    h = dashboard.ledger_html(f)
+    assert "<td>MUU</td><td>16.52</td>" in h and "|---|" not in h
+    assert "<b>UPS</b> skipped &lt;script&gt;" in h                      # escaped
+    assert h.index("Dec 21, 2026") < h.index("Dec 20, 2026")              # newest day first
+    assert "auto' open><summary><b>Dec 21, 2026" in h                     # latest day open
+    assert "auto' open><summary><b>Open positions" in h
+    assert "<details class='card ledger-sec'><summary><b>Dec 20" in h     # older days closed
