@@ -14,11 +14,26 @@ CT = ZoneInfo("America/Chicago")
 log = logging.getLogger("scanner")
 
 
+def _raise_file_limit(want=4096):
+    """Background (launchd) programs start with a 256 open-file limit; raise it."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = want if hard == resource.RLIM_INFINITY else min(want, hard)
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
+_raise_file_limit()
+
+
 def get_bars(tickers, interval="5m", period="5d"):
     """Return {ticker: DataFrame[open, high, low, close, volume]} indexed in Central time."""
     df = yf.download(
         list(tickers), interval=interval, period=period, group_by="ticker",
-        auto_adjust=False, prepost=False, progress=False, threads=True,
+        auto_adjust=False, prepost=False, progress=False, threads=False,   # threads leak a cache file per download
     )
     out = {}
     for t in tickers:

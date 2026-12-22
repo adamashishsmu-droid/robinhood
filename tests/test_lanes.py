@@ -232,3 +232,12 @@ def test_day_recap_content(tmp_path):
     assert "Closed NVDA (pullback) 10 @ 100.00" in body
     assert "open P&L -$1,349.10" in body                            # (311.66 - 401.60) * 15
     assert "Checked today: META · Skipped: UPS" in body
+
+
+
+def test_downloads_without_threads(monkeypatch):
+    import data
+    seen = {}
+    monkeypatch.setattr(data.yf, "download", lambda *a, **k: seen.update(k) or pd.DataFrame())
+    data.get_bars(["X"])
+    assert seen["threads"] is False          # threaded downloads leaked open files (Dec 22)

@@ -39,6 +39,7 @@ def test_needs_key(tmp_path, monkeypatch):
 def test_page_shows_position_and_move(tmp_path, monkeypatch):
     app, _ = make_app(tmp_path, monkeypatch)
     alerts.record("Check with Claude: SOXL scalp ~7/10", 'Don\'t buy yet.\nsend: "check SOXL scalp"')
+    app.today_fn = lambda: dt.datetime.now(alerts.CT).date()    # alert is stamped with the real date
     _, _, body = app.handle("GET", "/", {}, {}, {"k": "secret-key"})
     assert "AMAT" in body and "-$1,349.10" in body          # (311.66 - 401.60) * 15 = -89.94 * 15
     assert "-5.1% · -0.8 ATR" in body
