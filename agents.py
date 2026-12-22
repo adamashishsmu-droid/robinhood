@@ -213,7 +213,7 @@ Risk manager (exact math, trust these numbers): ticket={json.dumps(ticket)} prob
 JSON: {{"verdict": "GO"|"NO", "score": int, "reason": "one or two short sentences a trader can act on"}}"""
 
 
-def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None):
+def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None):
     """Full team review. Returns a dict with verdict, score, reason, ticket, details."""
     a = cfg.get("agents", {})
     book = book or pos.load()
@@ -243,7 +243,8 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None):
         verdict = "NO"
         final["reason"] = (final.get("reason", "") + " (overruled: a hard rule failed)").strip()
     out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, reason=final.get("reason", ""),
-               ticket=ticket, problems=problems, verifier=verifier, news=news, time=now.isoformat())
+               ticket=ticket, problems=problems, verifier=verifier, news=news, time=now.isoformat(),
+               scanner_score=scanner_score)
     try:
         LOGS.mkdir(exist_ok=True)
         with open(LOGS / "verdicts.jsonl", "a") as f:

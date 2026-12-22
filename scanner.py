@@ -162,6 +162,10 @@ class Scanner:
         self.data_warned = set()    # dates the no-data warning went out
         self.done = DoneToday(done_path or HERE / "logs" / "done_today.txt")   # (date, job) pairs already run today
         self.monitor_sent = {}      # date -> set of monitor alert keys
+        self.agent_last = {}        # (ticker, lane) -> (time, scanner score, verdict or "pending")
+        self._agent_lock = threading.Lock()
+        self._start = lambda fn: threading.Thread(target=fn, daemon=True).start()
+        self._load_agent_memory()
         self.move_cache = {}        # date -> ({ticker: (prev_close, atr)}, {ticker: peak ATR move})
         self.log_path = HERE / "logs" / "scan_log.csv"
         self.log_path.parent.mkdir(exist_ok=True)
@@ -234,28 +238,77 @@ class Scanner:
                         threading.Thread(target=self._claude_review, args=(title, body), daemon=True).start()
         return results
 
+    def _load_agent_memory(self):
+        """Today's reviews from logs/verdicts.jsonl, so a restart doesn't re-review the same names."""
+        today = dt.date.today().isoformat()
+        try:
+            for ln in (HERE / "logs" / "verdicts.jsonl").read_text().splitlines():
+                v = json.loads(ln)
+                if v.get("time", "").startswith(today):
+                    t = dt.datetime.fromisoformat(v["time"])
+                    self.agent_last[(v["ticker"], v["lane"])] = (t, v.get("scanner_score", v["score"]), v["verdict"])
+        except (OSError, ValueError, KeyError):
+            pass
+
     def _send_to_agents(self, r, lane, now, flat_by=None):
-        """Hand a flagged setup to the Claude agent team (background thread). False = not sent,
-        so the caller pushes the plain heads-up instead."""
-        if not agents.enabled(self.cfg) or not agents.take_slot(self.cfg, now.date()):
+        """Hand a flagged setup to the Claude agent team (background thread).
+        True = handled here (reviewed, skipped as a repeat, or held back after the daily limit).
+        False = agents are off, so the caller pushes the plain heads-up instead."""
+        if not agents.enabled(self.cfg):
             return False
+        a = self.cfg.get("agents", {})
+        key = (r.ticker, lane)
+        with self._agent_lock:
+            last = self.agent_last.get(key)
+            if last:
+                t, score, verdict = last
+                fresh = now - t < dt.timedelta(minutes=a.get("repeat_minutes", 60))
+                if verdict == "pending" or (fresh and r.score <= score):
+                    log.info("agents: skip %s %s (%s at %s, scanner %s/10, now %s/10)",
+                             r.ticker, lane, verdict, clock(t), score, r.score)
+                    return True
+            if not agents.take_slot(self.cfg, now.date()):
+                self._agent_limit_reached(r, lane, now)
+                return True
+            self.agent_last[key] = (now, r.score, "pending")
         fails = [n for n, ok, _ in r.musts + r.grades if not ok]
         note = (f"~{r.score}/10 at {r.price:.2f}" + (f"; weak: {', '.join(fails)}" if fails else "")
                 + "; Yahoo volume/VWAP are unreliable, so recheck them")
 
         def work():
             try:
-                v = agents.review(self.cfg, r.ticker, lane, note, now)
+                v = agents.review(self.cfg, r.ticker, lane, note, now, scanner_score=r.score)
+                with self._agent_lock:
+                    self.agent_last[key] = (now, r.score, v["verdict"])
                 title, body = agents.format_verdict(v, self.cfg, flat_by)
                 log.info("AGENTS %s\n%s", title, body)
-                alerts.push(self.cfg, title, body, priority="high" if v["verdict"] == "GO" else "default",
-                            tags="white_check_mark" if v["verdict"] == "GO" else "no_entry_sign")
+                go = v["verdict"] == "GO"
+                # GO buzzes; NO arrives silently (ntfy low priority = no sound)
+                alerts.push(self.cfg, title, body, priority="high" if go else "low",
+                            tags="white_check_mark" if go else "no_entry_sign")
             except Exception as e:
                 log.exception("agent review failed")
+                with self._agent_lock:
+                    self.agent_last.pop(key, None)
                 title, body = rules.format_heads_up(r, lane)
                 alerts.push(self.cfg, title, body + f"\n(Agent review failed: {str(e)[:80]})")
-        threading.Thread(target=work, daemon=True).start()
+        self._start(work)
         return True
+
+    def _agent_limit_reached(self, r, lane, now):
+        """One push when the daily limit is hit; after that, setups only go to the dashboard."""
+        title = f"Not reviewed (daily agent limit): {r.ticker} {lane} ~{r.score}/10"
+        body = (f"{r.ticker} {r.price:.2f}. The agents' {self.cfg.get('agents', {}).get('daily_cap', 15)} "
+                f'reviews for today are used. Send "check {r.ticker} {lane}" to Claude if you want it checked.')
+        if (now.date(), "agent limit") not in self.done:
+            self.done.add((now.date(), "agent limit"))
+            alerts.push(self.cfg, "Agent limit reached for today",
+                        f"All {self.cfg.get('agents', {}).get('daily_cap', 15)} agent reviews are used. More setups "
+                        "will be listed on the dashboard (Today's alerts) without a notification.\n\n" + body,
+                        priority="default", tags="hourglass")
+        else:
+            alerts.record(title, body)
+        log.info("agents: limit reached, %s %s listed on the dashboard only", r.ticker, lane)
 
     def brief_job(self, now, push=True):
         title, body = agents.market_brief(self.cfg, now)

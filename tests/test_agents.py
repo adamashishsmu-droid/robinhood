@@ -104,3 +104,70 @@ def test_verifier_retries_once_without_data(tmp_path, monkeypatch):
         return good(prompt, tools, model, timeout, builtin)
     v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY)
     assert calls["v"] == 2 and v["verdict"] == "GO"
+
+
+# ---------- hand-off from the scanner: repeats, quiet NOs, daily limit ----------
+import rules  # noqa: E402
+
+
+def handoff(tmp_path, monkeypatch, verdict="NO", cap=15):
+    cfg = dict(CFG)
+    cfg["agents"] = dict(CFG["agents"], daily_cap=cap)
+    s = scanner.Scanner(cfg, done_path=tmp_path / "done.txt")
+    s.agent_last.clear()
+    s._start = lambda fn: fn()                                   # run reviews inline
+    pushes, recorded, reviews = [], [], []
+    monkeypatch.setattr(scanner.agents, "enabled", lambda c: True)
+    monkeypatch.setattr(scanner.agents, "LOGS", tmp_path)
+    monkeypatch.setattr(scanner.agents, "_usage_file", lambda: tmp_path / "usage.json")
+    monkeypatch.setattr(scanner.alerts, "push", lambda c, t, b, **k: pushes.append((t, k.get("priority"))))
+    monkeypatch.setattr(scanner.alerts, "record", lambda t, b: recorded.append(t))
+
+    def fake_review(c, ticker, lane, note, now, scanner_score=None):
+        reviews.append(ticker)
+        return dict(ticker=ticker, lane=lane, verdict=verdict, score=8, reason="r", ticket=None,
+                    problems=[], verifier={"checks": []}, news={}, time=now.isoformat())
+    monkeypatch.setattr(scanner.agents, "review", fake_review)
+    return s, pushes, recorded, reviews
+
+
+def res(ticker, score):
+    return rules.Result(ticker=ticker, side="long", price=40.0, score=score)
+
+
+def test_no_repeat_review_within_an_hour(tmp_path, monkeypatch):
+    s, pushes, _, reviews = handoff(tmp_path, monkeypatch)
+    assert s._send_to_agents(res("SOXS", 7), "scalp", NOW)
+    assert s._send_to_agents(res("SOXS", 7), "scalp", NOW + dt.timedelta(minutes=30))   # skipped
+    assert s._send_to_agents(res("SOXS", 8), "scalp", NOW + dt.timedelta(minutes=35))   # score went up
+    assert s._send_to_agents(res("SOXS", 8), "scalp", NOW + dt.timedelta(minutes=100))  # hour passed
+    assert reviews == ["SOXS", "SOXS", "SOXS"]
+    assert agents.used_today(NOW.date(), tmp_path / "usage.json") == 3                  # skips cost nothing
+
+
+def test_no_is_silent_go_buzzes(tmp_path, monkeypatch):
+    s, pushes, _, _ = handoff(tmp_path, monkeypatch, verdict="NO")
+    s._send_to_agents(res("TZA", 7), "scalp", NOW)
+    assert pushes[-1][1] == "low"
+    s, pushes, _, _ = handoff(tmp_path / "b", monkeypatch, verdict="GO")
+    s._send_to_agents(res("TZA", 8), "scalp", NOW)
+    assert pushes[-1][1] == "high"
+
+
+def test_one_notice_at_the_limit_then_dashboard_only(tmp_path, monkeypatch):
+    s, pushes, recorded, reviews = handoff(tmp_path, monkeypatch, cap=1)
+    assert s._send_to_agents(res("A", 7), "scalp", NOW)               # uses the only slot
+    assert s._send_to_agents(res("B", 7), "scalp", NOW)               # limit: one notice
+    assert s._send_to_agents(res("C", 7), "scalp", NOW)               # dashboard only
+    assert s._send_to_agents(res("D", 7), "scalp", NOW)
+    assert reviews == ["A"]
+    titles = [t for t, _ in pushes]
+    assert titles.count("Agent limit reached for today") == 1 and len(pushes) == 2
+    assert recorded == ["Not reviewed (daily agent limit): C scalp ~7/10",
+                        "Not reviewed (daily agent limit): D scalp ~7/10"]
+
+
+def test_agents_off_falls_back_to_heads_up(tmp_path, monkeypatch):
+    s, *_ = handoff(tmp_path, monkeypatch)
+    monkeypatch.setattr(scanner.agents, "enabled", lambda c: False)
+    assert s._send_to_agents(res("X", 7), "scalp", NOW) is False
