@@ -210,6 +210,74 @@ def ledger_html(path=None):
     return "".join(out)
 
 
+def _today_jsonl(name, today):
+    out = []
+    try:
+        for ln in (LOGS / name).read_text().splitlines():
+            try:
+                x = json.loads(ln)
+            except ValueError:
+                continue
+            if x.get("time", "").startswith(today.isoformat()):
+                out.append(x)
+    except OSError:
+        pass
+    return out
+
+
+def agent_reviews_html(cfg, today, now=None):
+    """Today's agent verdicts with every check, the budget, and setups that weren't reviewed."""
+    import agents
+    import scanner
+    e = html.escape
+    now = now or dt.datetime.now(scanner.CT)
+    a = cfg.get("agents", {})
+    if not a.get("enabled"):
+        return "<div class='card empty'>Agents are off (config.toml [agents] enabled).</div>"
+    u = agents._usage(today)
+    w = scanner.windows(now, cfg) if now.date() == today else None
+    win = (w["first_entry"], w["last_entry"]) if w else None
+    b = agents.budget(cfg, now, win)
+    scalp_used = u["by_kind"].get("scalp", 0)
+    nxt = agents.next_scalp_slot(cfg, scalp_used, win) if win else None
+    nxt_txt = (f" · next opens {scanner.clock(nxt)}" if nxt and nxt > now and scalp_used >= b["scalp"] else "")
+    head = (f"<div class=budget><span><b>{u['count']}</b> of {b['cap']} reviews used</span>"
+            f"<span>scalps {scalp_used}/{b['scalp']} unlocked ({b['scalp_total']} max){e(nxt_txt)}</span>"
+            f"<span>swings {u['by_kind'].get('swing', 0)} · ideas {u['by_kind'].get('idea', 0)}/{b['idea']}</span></div>")
+    cards = []
+    for v in reversed(_today_jsonl("verdicts.jsonl", today)):
+        go = v.get("verdict") == "GO"
+        rows = "".join(
+            f"<tr><td><span class='tag {'must' if c.get('kind') == 'MUST' else 'grade'}'>{e(str(c.get('kind', '')))}</span></td>"
+            f"<td>{e(str(c.get('name', '')))}</td><td>{e(str(c.get('value', '')))}</td>"
+            f"<td class={'up' if c.get('pass') else 'down'}>{'✓' if c.get('pass') else '✗'}</td></tr>"
+            for c in v.get("verifier", {}).get("checks", []))
+        n, k = v.get("news", {}), v.get("ticket")
+        extra = []
+        if k:
+            extra.append(f"<b>Ticket:</b> {k['shares']} @ {k['entry']:.2f}, stop {k['stop']:.2f}, target {k['target']:.2f}, "
+                         f"risk ${k['risk']:,.2f}")
+        for label, key in (("Catalyst", "catalyst"), ("Earnings", "earnings_date"), ("News", "summary")):
+            if n.get(key):
+                extra.append(f"<b>{label}:</b> {e(str(n[key]))}")
+        extra += [f"<b>Flag:</b> {e(str(f))}" for f in v.get("problems", []) + n.get("red_flags", [])]
+        cards.append(f"""<details class='alert k-{'go' if go else 'no'}'><summary>
+  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'NO'}</span>
+  <span class=a-title>{e(v['ticker'])} {e(v['lane'])} {v.get('score', '?')}/10 · {e(v.get('reason', '')[:140])}</span></summary>
+  <div class=review>{'<div class=table-wrap><table class=ledger><tbody>' + rows + '</tbody></table></div>' if rows else ''}
+  {''.join(f'<p class=sub>{x}</p>' for x in extra)}
+  <button class=ghost onclick="copyText(this, {e(json.dumps(f"check {v['ticker']} {v['lane']}"))})">Copy for Claude</button></div></details>""")
+    latest = {}
+    for ev in _today_jsonl("agent_events.jsonl", today):
+        latest[(ev["ticker"], ev["lane"])] = ev
+    held = sorted(latest.values(), key=lambda x: x["time"], reverse=True)[:12]
+    held_html = ("<div class=sub style='margin-top:10px'>Not reviewed (latest per ticker):</div><ul class=plain>" +
+                 "".join(f"<li><span class=sub>{e(x['time'][11:16])}</span> <b>{e(x['ticker'])}</b> {e(x['lane'])} · "
+                         f"{e(x['why'])}</li>" for x in held) + "</ul>") if held else ""
+    body = "".join(cards) or "<div class=sub>No agent reviews yet today.</div>"
+    return f"<section class=card>{head}<div class=alerts style='margin-top:10px'>{body}</div>{held_html}</section>"
+
+
 def rules_html(path=None):
     """RULES.md as one tap-to-open card per section."""
     e = html.escape
@@ -526,6 +594,8 @@ class App:
 <main>
   <h2>Positions <span class=sub>swing risk ${risk:,.0f} of ${cap:,.0f}</span></h2>
   {pos_html}
+  <h2>Agent reviews</h2>
+  {agent_reviews_html(self.cfg, today)}
   <h2>Today's alerts</h2>
   <div class=alerts>{alerts_html}</div>
   <h2>Ledger <span class=sub>LEDGER.md · private, this Mac only</span></h2>
@@ -647,6 +717,9 @@ background:linear-gradient(90deg,var(--down-bg),var(--card2) 40%,var(--card2) 60
 .alert pre{margin:0;padding:0 12px 12px;white-space:pre-wrap;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
 .a-time{color:var(--muted);font-size:12px;width:38px} .a-title{flex:1;min-width:160px;font-weight:500}
 .a-kind{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;padding:2px 7px;border-radius:6px;background:var(--card2);color:var(--muted)}
+.k-go{border-left-color:var(--up)} .k-go .a-kind{color:var(--up)} .k-no{border-left-color:var(--down)} .k-no .a-kind{color:var(--down)}
+.review{padding:0 12px 12px} .review p{margin:6px 0}
+.budget{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)} .budget b{color:var(--text)}
 .k-setup{border-left-color:var(--scalp)} .k-setup .a-kind{color:var(--scalp)}
 .k-move{border-left-color:var(--up)} .k-move .a-kind{color:var(--up)} .k-move.down{border-left-color:var(--down)} .k-move.down .a-kind{color:var(--down)}
 .k-list{border-left-color:var(--catalyst)} .k-list .a-kind{color:var(--catalyst)}

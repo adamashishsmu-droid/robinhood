@@ -113,3 +113,25 @@ def test_ledger_section(tmp_path):
     assert "auto' open><summary><b>Dec 21, 2026" in h                     # latest day open
     assert "auto' open><summary><b>Open positions" in h
     assert "<details class='card ledger-sec'><summary><b>Dec 20" in h     # older days closed
+
+
+def test_agent_reviews_card(tmp_path, monkeypatch):
+    import agents
+    monkeypatch.setattr(dashboard, "LOGS", tmp_path)
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    cfg = scanner.load_cfg()
+    day = dt.date(2026, 12, 22)
+    (tmp_path / "verdicts.jsonl").write_text(json.dumps({
+        "time": "2026-12-22T08:45:30-06:00", "ticker": "SPXS", "lane": "scalp", "verdict": "NO", "score": 8,
+        "reason": "Liquidity MUST failed: 81k shares", "ticket": None, "problems": [],
+        "verifier": {"checks": [{"name": "5-min bar volume", "kind": "MUST", "value": "81k sh", "pass": False}]},
+        "news": {"earnings_date": None}}) + "\n")
+    (tmp_path / "agent_events.jsonl").write_text(
+        json.dumps({"time": "2026-12-22T09:01:00-06:00", "ticker": "TECS", "lane": "scalp",
+                    "why": "scanner 7/10, below the 8/10 review bar"}) + "\n")
+    agents.take_slot(cfg, day, tmp_path / "agent_usage.json", "scalp",
+                     dt.datetime(2026, 12, 22, 8, 46, tzinfo=scanner.CT), None)
+    h = dashboard.agent_reviews_html(cfg, day, dt.datetime(2026, 12, 22, 9, 5, tzinfo=scanner.CT))
+    assert "<b>1</b> of 18 reviews used" in h
+    assert "SPXS scalp 8/10" in h and "81k sh" in h and "✗" in h
+    assert "TECS</b> scalp · scanner 7/10, below the 8/10 review bar" in h
