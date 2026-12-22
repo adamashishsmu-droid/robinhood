@@ -100,7 +100,7 @@ class Commands:
             if time.monotonic() - self.last < 15:
                 return self.push("Slow down", "One command every 15 seconds.")
             self.last = time.monotonic()
-            log.info("phone command: %s %s", cmd, " ".join(a for a in args if a))
+            log.info("phone command: %s %s", cmd, " ".join(str(a) for a in args if a is not None))
             getattr(self, "do_" + cmd)(*args)
         except Exception as e:
             log.exception("phone command %s failed", cmd)
@@ -213,6 +213,12 @@ class Commands:
                                  f"Send the price, a space, then shares, e.g. {price:.2f} 50.")
         if stop >= price:
             notes.append(f"Stop {stop:.2f} is at or above the fill: check it on Fidelity.")
+        open_now = [p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker]
+        if open_now:
+            p = open_now[0]
+            return self.push(f"Not logged: {ticker} is already open",
+                             f"On the desk: {p['shares']} @ {p['entry']:g}, stop {p['stop']:g}, target {p['target']:g}. "
+                             "Fix it on the dashboard (Sold it, then add it again), or send Sold first.")
         pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), **self.pos_kw())
         risk = (price - stop) * shares if 0 < stop < price else None
         cap = cfg["scalp"]["max_risk"] if lane == "scalp" else cfg["pullback"]["max_risk"]

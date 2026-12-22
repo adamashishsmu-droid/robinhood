@@ -137,3 +137,18 @@ def test_sold_unknown_and_risk_warning(tmp_path):
     assert pushes[-1][0] == "Not logged: TQQQ"
     c.do_bought("SOXL", 38.15, 100)                                            # 0.64 x 100 = $64 > $50
     assert "over the $50 limit" in pushes[-1][1]
+
+
+def test_bought_and_sold_through_handle(tmp_path):
+    """The full path the phone uses (handle -> log line -> do_bought), not just do_bought."""
+    import positions as pos
+    c, pushes = _desk(tmp_path, [GO])
+    c.handle("bought SOXL 38.15 75")
+    assert pushes[-1][0] == "Logged: bought 75 SOXL @ 38.15 (scalp)"
+    c.last = 0
+    c.handle("bought SOXL 38.20 75")                                           # already open: no duplicate
+    assert pushes[-1][0] == "Not logged: SOXL is already open"
+    assert len(pos.load(c.positions_path)["position"]) == 1
+    c.last = 0
+    c.handle("sold SOXL 38.61")
+    assert pushes[-1][0] == "Logged: sold 75 SOXL @ 38.61"
