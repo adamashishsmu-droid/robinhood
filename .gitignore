@@ -4,3 +4,5 @@ __pycache__/
 logs/
 local.toml
 positions.toml
+.DS_Store
+LEDGER.md
