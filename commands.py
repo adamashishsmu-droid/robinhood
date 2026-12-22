@@ -158,11 +158,15 @@ class Commands:
         if not results:
             return self.push(f"Scan {sc.clock(now)} CT", "No market data right now.")
         heads_up = cfg["alerts"].get("mode", "heads_up") == "heads_up"
+        w = sc.windows(now, cfg)
+        window_open = bool(w) and w["first_entry"] <= now <= w["last_entry"]
         rows, passing = [], 0
         for r in sorted(results, key=lambda r: (r.musts_pass, r.score), reverse=True):
             need = rules.needed_score(now, cfg, False, r.ticker)
             fails = [n for n, p, _ in r.musts if not p]
-            if r.musts_pass and r.score >= need:
+            if r.musts_pass and r.score >= need and not window_open:
+                rows.append(f"○ {r.ticker} {r.score}/10 (would pass; window closed)")
+            elif r.musts_pass and r.score >= need:
                 passing += 1
                 rows.append(f"✓ {r.ticker} {r.score}/10 (need {need})")
             elif r.musts_pass:
@@ -170,8 +174,15 @@ class Commands:
             else:
                 rows.append(f"✗ {r.ticker} {r.score or '-'}/10 fails {','.join(fails)}")
         mkt = next((d for r in results for n, p, d in r.musts if n == "Market"), "")
-        title = f"Scan {sc.clock(now)} CT: {passing} pass" + (f" · {mkt.split('market ')[-1]}" if mkt else "")
-        tail = ("\nPassing names go to the agents on the next scan." if passing and heads_up else "")
+        mk = f" · {mkt.split('market ')[-1]}" if mkt else ""
+        if window_open:
+            title = f"Scan {sc.clock(now)} CT: {passing} pass{mk}"
+        else:
+            span = f" ({sc.clock(w['first_entry'])}-{sc.clock(w['last_entry'])})" if w else ""
+            title = f"Scan {sc.clock(now)} CT: scalp window closed{span}, info only{mk}"
+        tail = "\nRough scores on Yahoo data; Check stock gives the real grade."
+        if passing and heads_up:
+            tail = "\nPassing names go to the agents on the next scan." + tail
         self.push(title, "\n".join(rows[:8]) + tail)
 
     def do_check(self, ticker, lane=None):

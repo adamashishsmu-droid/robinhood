@@ -163,3 +163,23 @@ def test_practice_ticker_writes_nothing(tmp_path):
     c.handle("sold test 12.50")
     assert pushes[-1][0] == "Test OK: sold TEST @ 12.50"
     assert not c.positions_path.exists() or pos.load(c.positions_path)["position"] == []
+
+
+def test_scan_after_window_is_info_only():
+    import rules
+    r = rules.Result("SQQQ", "inverse", 41.0)
+    r.musts.append(("Market", True, "inverse ETF, market mixed"))
+    r.score = 8
+
+    class S(FakeScanner):
+        def scan(self, now, push=True):
+            return [r]
+    for when, ok in ((NOW, True), (NOW.replace(hour=14, minute=22), False)):
+        pushes = []
+        commands.Commands(S(), lambda w=when: w, lambda t, b, priority="default": pushes.append((t, b))).handle("scan")
+        title, body = pushes[-1]
+        if ok:
+            assert title == "Scan 1:20 CT: 1 pass · mixed" and "✓ SQQQ 8/10" in body
+        else:
+            assert "scalp window closed" in title and "info only" in title
+            assert "✓" not in body and "○ SQQQ 8/10" in body and "agents on the next scan" not in body
