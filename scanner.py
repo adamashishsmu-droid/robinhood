@@ -329,10 +329,56 @@ class Scanner:
         log.info("agents: limit reached, %s %s listed on the dashboard only", r.ticker, lane)
 
     def brief_job(self, now, push=True):
-        title, body = agents.market_brief(self.cfg, now)
+        title, body, ideas = agents.market_brief(self.cfg, now)
         log.info("BRIEF %s\n%s", title, body)
+        try:
+            (HERE / "logs" / "brief_today.json").write_text(json.dumps({"date": now.date().isoformat(), "ideas": ideas}))
+        except OSError:
+            pass
         if push:
             alerts.push(self.cfg, title, body, priority="default", tags="newspaper")
+
+    def ideas_job(self, now, push=True):
+        """8:40: the agents review the brief's ideas plus the scanner's lane 2 candidates, one push."""
+        try:
+            b = json.loads((HERE / "logs" / "brief_today.json").read_text())
+            brief = b["ideas"] if b.get("date") == now.date().isoformat() else []
+        except (OSError, ValueError, KeyError):
+            brief = []
+        try:
+            m = json.loads((HERE / "logs" / "morning_today.json").read_text())
+            names = m["names"] if m.get("date") == now.date().isoformat() else []
+        except (OSError, ValueError, KeyError):
+            names = []
+        book = pos.load()
+        exclude = pos.held_tickers(book) | pos.skipped(book, now.date()) | set(self.cfg["swing"]["exclude"])
+        picks = agents.pick_ideas(brief, names, exclude, self.cfg["agents"].get("idea_reviews", 3))
+        if not picks:
+            log.info("IDEAS: nothing to review")
+            return []
+        lines, verdicts = [], []
+        for t, why in picks:
+            if not agents.take_slot(self.cfg, now.date(), kind="idea", now=now)[0]:
+                break
+            try:
+                v = agents.review(self.cfg, t, "catalyst", f"morning idea: {why}", now)
+            except Exception as e:
+                log.exception("idea review failed")
+                lines.append(f"{t}: review failed ({str(e)[:60]})")
+                continue
+            verdicts.append(v)
+            title, body = agents.format_verdict(v, self.cfg)
+            lines.append(title + "\n  " + (v.get("reason") or "")[:200])
+        pos.add_checked([v["ticker"] for v in verdicts], 0, now.date())
+        gos = [v for v in verdicts if v["verdict"] == "GO"]
+        title = (f"Morning ideas: {len(gos)} GO" if gos else "Morning ideas: no GO") + \
+            f" ({', '.join(v['ticker'] for v in verdicts) or 'none reviewed'})"
+        body = "\n\n".join(lines) + "\n\nThese are now marked checked for today."
+        log.info("IDEAS %s\n%s", title, body)
+        if push and lines:
+            alerts.push(self.cfg, title, body, priority="high" if gos else "low",
+                        tags="white_check_mark" if gos else "bulb")
+        return verdicts
 
     def review_job(self, now, push=True):
         _, recap = self.recap_job(now, push=False)
@@ -417,6 +463,8 @@ class Scanner:
                         self._safe(self.brief_job, now)
                     if self._once_today(now, "morning", at(cfg["swing"]["morning_list"])):
                         self._safe(self.morning_job, now)
+                    if agents.enabled(cfg) and self._once_today(now, "ideas", at(cfg["swing"]["morning_list"])):
+                        threading.Thread(target=self._safe, args=(self.ideas_job, now), daemon=True).start()
                     passed = [t for t in cfg["pullback"]["scan_times"] if at(t) <= now]
                     if passed and (now.date(), "pullback " + passed[-1]) not in self.done:
                         self.done.update((now.date(), "pullback " + t) for t in passed)

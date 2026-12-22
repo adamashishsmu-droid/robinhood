@@ -20,7 +20,7 @@ class FakeClock:
 def stubbed(clock, tmp):
     s = scanner.Scanner(CFG, done_path=tmp / "done.txt")
     ran = []
-    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job", "recap_job", "brief_job", "review_job"):
+    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job", "recap_job", "brief_job", "review_job", "ideas_job"):
         setattr(s, job, lambda now, *a, _j=job, **k: ran.append((_j, now)))
     return s, ran
 

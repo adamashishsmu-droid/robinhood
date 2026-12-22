@@ -198,3 +198,35 @@ def test_agents_off_falls_back_to_heads_up(tmp_path, monkeypatch):
     s, *_ = handoff(tmp_path, monkeypatch)
     monkeypatch.setattr(scanner.agents, "enabled", lambda c: False)
     assert s._send_to_agents(res("X", 8), "scalp", NOW) is False
+
+
+def test_pick_ideas_order_and_exclusions():
+    brief = [{"ticker": "AMRZ", "why": "Elliott stake"}, {"ticker": "MUU", "why": "held"}]
+    picks = agents.pick_ideas(brief, ["CCL", "AMRZ", "DG", "META"], {"MUU", "UPS"}, limit=3)
+    assert picks == [("AMRZ", "Elliott stake"), ("CCL", "scanner lane 2 candidate (technicals pass)"),
+                     ("DG", "scanner lane 2 candidate (technicals pass)")]
+
+
+def test_catalyst_sizing_uses_300_risk():
+    t, probs = agents.risk_ticket(CFG, "catalyst", 45.00, 43.70, 48.90, EMPTY, "AMRZ")
+    assert t["shares"] == 222 and t["risk"] == 288.6 and probs == []      # 300//1.30=230 but $10k cash cap: 10000//45=222
+
+
+def test_ideas_job_one_push_and_marks_checked(tmp_path, monkeypatch):
+    s, pushes, _, reviews = handoff(tmp_path, monkeypatch, verdict="NO")
+    cfg = dict(s.cfg)
+    cfg["agents"] = dict(cfg["agents"], idea_reviews=2, daily_cap=18)
+    s.cfg = cfg
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(scanner, "HERE", tmp_path)
+    today = NOW.date()
+    (logs / "brief_today.json").write_text(json.dumps({"date": today.isoformat(), "ideas": [{"ticker": "AMRZ", "why": "x"}]}))
+    (logs / "morning_today.json").write_text(json.dumps({"date": today.isoformat(), "names": ["CCL", "DG"]}))
+    checked = []
+    monkeypatch.setattr(scanner.pos, "load", lambda: EMPTY | {"skip": [], "checked": []})
+    monkeypatch.setattr(scanner.pos, "add_checked", lambda names, days, day: checked.extend(names))
+    s.ideas_job(NOW.replace(hour=8, minute=40))
+    assert reviews == ["AMRZ", "CCL"]                                    # limited to 2
+    assert len(pushes) == 1 and pushes[0][0] == "Morning ideas: no GO (AMRZ, CCL)" and pushes[0][1] == "low"
+    assert checked == ["AMRZ", "CCL"]

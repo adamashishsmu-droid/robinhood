@@ -346,18 +346,40 @@ def format_verdict(v, cfg, flat_by=None):
 
 # ---------- daily agents ----------
 def market_brief(cfg, now, runner=run_claude):
+    """(title, body, ideas). ideas: up to 3 [{"ticker", "why"}] with a fresh, specific catalyst today."""
     prompt = f"""Morning market brief for {now:%A %Y-%m-%d} at {now:%H:%M} CT, for a trader running scalps and swings.
 Fetch SPY, QQQ (vs their 20-day SMA and prior close), VIX level and change, and today's scheduled US economic
 releases (web search). Note anything that should make the desk more careful today.
+Also name up to 3 US stocks with a FRESH, specific catalyst today or this week (activist stake, FDA decision,
+contract, guidance, upgrade with a clear reason), price above $10, average volume above 1M shares, above their
+20- and 50-day averages. Past news alone doesn't count. Fewer than 3 is fine; none is fine.
 JSON: {{"risk": "risk-on"|"mixed"|"risk-off", "spy": str, "qqq": str, "vix": str,
- "events_today": [str], "notes": [str]}}"""
-    b = runner(prompt, MARKET_READ + ["WebSearch"], cfg.get("agents", {}).get("model", "sonnet"),
+ "events_today": [str], "notes": [str], "ideas": [{{"ticker": str, "why": "one line"}}]}}"""
+    b = runner(prompt, MARKET_READ + [AV + "NEWS_SENTIMENT", "WebSearch"], cfg.get("agents", {}).get("model", "sonnet"),
                cfg.get("agents", {}).get("timeout_seconds", 240), "WebSearch")
+    ideas = [i for i in b.get("ideas", []) if isinstance(i, dict) and re.fullmatch(r"[A-Z.]{1,6}", str(i.get("ticker", "")))][:3]
     title = f"Market brief: {b.get('risk', '?')}"
     body = "\n".join([f"SPY {b.get('spy', '?')}", f"QQQ {b.get('qqq', '?')}", f"VIX {b.get('vix', '?')}"]
                      + (["", "Today:"] + [f"- {e}" for e in b.get("events_today", [])] if b.get("events_today") else [])
-                     + ([""] + [f"- {x}" for x in b.get("notes", [])] if b.get("notes") else []))
-    return title, body
+                     + ([""] + [f"- {x}" for x in b.get("notes", [])] if b.get("notes") else [])
+                     + (["", "Ideas (agents review them at 8:40):"] + [f"- {i['ticker']}: {i.get('why', '')}" for i in ideas]
+                        if ideas else []))
+    return title, body, ideas
+
+
+def pick_ideas(brief_ideas, morning_names, exclude, limit=3):
+    """Brief ideas first, then the scanner's lane 2 candidates; no duplicates, nothing held or skipped."""
+    out, why = [], {}
+    for i in brief_ideas:
+        t = i["ticker"].upper()
+        if t not in exclude and t not in why:
+            why[t] = i.get("why", "")
+            out.append(t)
+    for t in morning_names:
+        if t not in exclude and t not in why:
+            why[t] = "scanner lane 2 candidate (technicals pass)"
+            out.append(t)
+    return [(t, why[t]) for t in out[:limit]]
 
 
 def performance_review(cfg, recap_body, now, runner=run_claude):
