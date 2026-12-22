@@ -278,6 +278,30 @@ def agent_reviews_html(cfg, today, now=None):
     return f"<section class=card>{head}<div class=alerts style='margin-top:10px'>{body}</div>{held_html}</section>"
 
 
+def backtest_html():
+    """Lane 4 backtest card from logs/backtest.json (run: python3 backtest.py)."""
+    try:
+        res = json.loads((LOGS / "backtest.json").read_text())
+    except (OSError, ValueError):
+        return "<div class='card empty'>No backtest yet. Run <code>python3 backtest.py</code>.</div>"
+    s = res["summary"]
+
+    def tile(label, x):
+        cls = "up" if x["avg_r"] > 0 else "down" if x["avg_r"] < 0 else ""
+        return (f"<div class=tile><div class=tile-label>{label}</div><div class='tile-value {cls}'>{x['avg_r']:+.2f}R</div>"
+                f"<div class=tile-sub>{x['n']} trades · {x['win']}% winners · total {x['total_r']:+.1f}R</div></div>")
+    rows = "".join(f"<tr><td>{sc}/10</td><td>{x['n']}</td><td>{x['win']}%</td>"
+                   f"<td class={'up' if x['avg_r'] > 0 else 'down' if x['avg_r'] < 0 else ''}>{x['avg_r']:+.2f}R</td></tr>"
+                   for sc, x in s["by_score"].items())
+    exits = ", ".join(f"{k} {v}" for k, v in sorted(s["exits"].items(), key=lambda kv: -kv[1]))
+    return (f"<section class=card><div class=score-grid>{tile('8+/10 tickets (avg R)', s['ticket'])}"
+            f"{tile('Under 8, MUSTs pass', s['below'])}</div>"
+            f"<p class=sub>{html.escape(res['start'])} to {html.escape(res['end'])}, {res['tickers']} stocks, daily bars. "
+            f"Exits: {html.escape(exits)}. No past earnings filter.</p>"
+            "<div class=table-wrap><table class=ledger><thead><tr><th>Score</th><th>Trades</th><th>Winners</th>"
+            f"<th>Avg R</th></tr></thead><tbody>{rows}</tbody></table></div></section>")
+
+
 def scorecard_html():
     """Agent scorecard card from logs/scorecard.json (updated after the evening check)."""
     import scorecard
@@ -674,6 +698,8 @@ class App:
   {agent_reviews_html(self.cfg, today)}
   <h2>Agent scorecard</h2>
   {scorecard_html()}
+  <h2>Pullback backtest <span class=sub>lane 4, past 2 years</span></h2>
+  {backtest_html()}
   <h2>Today's alerts</h2>
   <div class=alerts>{alerts_html}</div>
   <h2>Ledger <span class=sub>LEDGER.md · private, this Mac only</span></h2>

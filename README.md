@@ -237,3 +237,7 @@ Every number is in `config.toml`, with the same values as LEDGER.md.
 If Claude Code is installed and logged in on your Mac, set `enabled = true` under `[claude]` in
 local.toml. Claude then checks news on scalp tickets and looks for catalysts on the morning lane 2
 list. This uses your Claude plan's normal usage.
+
+## Backtest
+
+`python3 backtest.py` replays lane 4 (pullback) on 2 years of daily bars with the scanner's own checks and exit rules, saves `logs/backtest.json` and shows it on the dashboard. `--no-breakeven` tests the rules without the +1R stop move. Catalyst and scalp lanes are not backtested (they need news, or 5-minute history Yahoo does not keep).
