@@ -42,6 +42,7 @@ inverse = ["SQQQ", "SOXS", "SPXS", "TZA", "MSTZ", "ERY", "TSLQ", "TECS"]
 
 [scalp]
 max_risk = 50.0                  # dollars per trade
+daily_loss_limit = 100.0         # realized scalp loss that pauses scalp setups for the day (0 = off)
 max_position = 4000.0            # dollars per trade
 target_pct = 1.2
 entry_cushion = 0.05             # marketable limit = ask + this
@@ -117,6 +118,8 @@ days_ahead = 7
 [monitor]
 near_stop_pct = 1.0
 near_target_pct = 1.0
+earnings_warn_days = 5           # evening push when a holding (or its underlying) reports within this
+underlying = { MUU = "MU" }      # leveraged ETFs: watch the real company's earnings
 
 [moves]
 # Big-move alerts on everything you hold (positions.toml), every 5 min during market hours.

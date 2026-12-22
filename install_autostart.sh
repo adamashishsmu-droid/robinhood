@@ -38,6 +38,8 @@ cat > "$PLIST" <<PL
     <string>$PY</string><string>$DEST/scanner.py</string><string>--until-evening</string>
   </array>
   <key>WorkingDirectory</key><string>$DEST</string>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
   <key>StartCalendarInterval</key><array>$DAYS</array>
   <key>StandardOutPath</key><string>$DEST/logs/launchd.log</string>
   <key>StandardErrorPath</key><string>$DEST/logs/launchd.log</string>
@@ -45,7 +47,12 @@ cat > "$PLIST" <<PL
 PL
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# bootout finishes asynchronously; retry the load for up to 10 s
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+  [ "$i" = 10 ] && { echo "Couldn't load $LABEL. Run: launchctl bootstrap gui/$(id -u) $PLIST"; exit 1; }
+  sleep 1
+done
 echo
 echo "Done. The scanner now starts at 8:25 CT Mon-Fri and stops after the 3:10 evening check."
 echo "Holidays: it sees the market is closed and exits right away."

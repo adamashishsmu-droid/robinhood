@@ -230,3 +230,35 @@ def test_ideas_job_one_push_and_marks_checked(tmp_path, monkeypatch):
     assert reviews == ["AMRZ", "CCL"]                                    # limited to 2
     assert len(pushes) == 1 and pushes[0][0] == "Morning ideas: no GO (AMRZ, CCL)" and pushes[0][1] == "low"
     assert checked == ["AMRZ", "CCL"]
+
+
+# ---------- safety nets ----------
+def test_earnings_warning_uses_underlying(tmp_path, monkeypatch):
+    s = scanner.Scanner(CFG, done_path=tmp_path / "d.txt")
+    book = {"position": [{"ticker": "MUU", "lane": "earnings", "shares": 60, "entry": 16.52, "stop": 12.56,
+                          "target": 21.48, "opened": "2026-12-17"}], "watch": []}
+    monkeypatch.setattr(scanner.pos, "load", lambda: book)
+    asked = []
+    soon = lambda t: asked.append(t) or dt.date(2026, 12, 24)
+    w = s.earnings_warnings(NOW, lookup=soon)
+    assert asked == ["MU"] and w[0][0] == "Earnings soon: MUU (MU reports) on Thu Dec 24"
+    assert s.earnings_warnings(NOW, lookup=lambda t: dt.date(2027, 3, 1)) == []
+
+
+def test_daily_loss_limit_pauses_scalps(tmp_path, monkeypatch):
+    p = tmp_path / "positions.toml"
+    for px in ("49.20", "49.10"):
+        scanner.pos.add("TQQQ", "scalp", 100, 50.0, 49.5, 50.6, path=p)
+        scanner.pos.close("TQQQ", px, path=p)
+    assert scanner.pos.realized_today("scalp", dt.date.today(), path=p) == -170.0   # -80 + -90
+
+
+def test_heartbeat_only_when_configured(monkeypatch):
+    hits = []
+    monkeypatch.setattr(scanner.alerts.urllib.request, "urlopen",
+                        lambda url, timeout: hits.append(url) or type("R", (), {"read": lambda self: b""})())
+    assert scanner.alerts.heartbeat({}) is False
+    assert scanner.alerts.heartbeat({"heartbeat": {"url": "https://hc-ping.com/abc"}}) is True
+    import time
+    time.sleep(0.2)
+    assert hits == ["https://hc-ping.com/abc"]

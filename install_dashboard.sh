@@ -27,7 +27,12 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# bootout finishes asynchronously; retry the load for up to 10 s
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break
+  [ "$i" = 10 ] && { echo "Couldn't load $LABEL. Run: launchctl bootstrap gui/$(id -u) $PLIST"; exit 1; }
+  sleep 1
+done
 sleep 2
 echo
 echo "Dashboard is running and will start by itself whenever you log in."

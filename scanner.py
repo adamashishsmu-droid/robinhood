@@ -62,6 +62,10 @@ def load_cfg():
     return cfg
 
 
+def money_str(x):
+    return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
+
+
 def hm(s):
     h, m = map(int, s.split(":"))
     return dt.time(h, m)
@@ -223,6 +227,16 @@ class Scanner:
             status = f"{r.score}/10" if r.musts_pass else "fail " + ",".join(fails)
             log.info("  %-5s %8.2f  %s", r.ticker, r.price, status)
 
+        limit = cfg["scalp"].get("daily_loss_limit", 0)
+        lost = pos.realized_today("scalp", now.date()) if limit else 0
+        if limit and lost <= -limit:
+            if push and self._once_today(now, "loss limit", now):
+                alerts.push(cfg, f"Scalp loss limit hit ({money_str(lost)} today)",
+                            f"Realized scalp P&L today is {money_str(lost)}, past the ${limit:,.0f} daily limit. "
+                            "No more scalp setups today. Swings and position alerts keep running.",
+                            priority="high", tags="stop_sign")
+            log.info("scalps paused: daily loss limit (%s)", money_str(lost))
+            return results
         for r in results:
             if r.ticket and r.score >= need and self._should_alert(r, now):
                 if heads_up:
@@ -454,6 +468,7 @@ class Scanner:
         while True:
             now = now_fn()
             w = windows(now, cfg)
+            alerts.heartbeat(cfg)                  # also on closed days, so a holiday isn't an alarm
             if until_evening and not w:
                 log.info("market closed today (%s): nothing to do, exiting", now.date())
                 return "closed"
@@ -587,8 +602,28 @@ class Scanner:
             alerts.push(self.cfg, title, body, priority="default", tags="clipboard")
         return title, body
 
+    def earnings_warnings(self, now, lookup=None):
+        """[(title, body)] for held positions (or their underlying) reporting within warn_days."""
+        lookup = lookup or data.next_earnings
+        m = self.cfg["monitor"]
+        under = m.get("underlying", {})
+        out = []
+        for t in sorted(pos.held_tickers(pos.load())):
+            src = under.get(t, t)
+            try:
+                d = lookup(src)
+            except Exception:
+                d = None
+            if d and 0 <= (d - now.date()).days <= m.get("earnings_warn_days", 5):
+                who = f"{t} ({src} reports)" if src != t else t
+                out.append((f"Earnings soon: {who} on {d:%a %b %d}",
+                            f"{src} reports on {d:%A %b %d}. A gap can jump past your stop. Decide before then "
+                            f"whether to hold {t} through it."))
+        return out
+
     def evening_job(self, now, push=True):
         items = daily_jobs.evening(self.cfg, now.date(), holidays(self.cfg))
+        items += self.earnings_warnings(now)
         for title, body in items:
             log.info("EVENING %s\n%s", title, body)
             if push:

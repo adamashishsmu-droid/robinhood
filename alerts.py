@@ -77,3 +77,20 @@ def today_alerts(path=None, today=None):
     except OSError:
         pass
     return out[::-1]
+
+
+def heartbeat(cfg):
+    """Ping the optional check-in URL (healthchecks.io) so your phone hears about it if the scanner
+    stops checking in. Set [heartbeat] url in local.toml. Runs in the background; never blocks."""
+    url = cfg.get("heartbeat", {}).get("url", "")
+    if not url:
+        return False
+    import threading
+
+    def ping():
+        try:
+            urllib.request.urlopen(url, timeout=10).read()
+        except Exception as e:
+            log.warning("heartbeat ping failed: %s", e)
+    threading.Thread(target=ping, daemon=True).start()
+    return True
