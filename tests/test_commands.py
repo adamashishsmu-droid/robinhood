@@ -81,3 +81,59 @@ def test_listen_reads_stream_and_skips_keepalives():
     cfg = {"commands": {"topic": "desk-cmd-x"}, "alerts": {"ntfy_server": "https://ntfy.sh"}}
     commands.listen(cfg, got.append, stop=stop, opener=Opener(), sleep=lambda s: None)
     assert got == ["scan"]
+
+
+def test_parse_bought_sold():
+    assert commands.parse("bought SOXL 38.15") == ("bought", ("SOXL", 38.15))
+    assert commands.parse("Bought soxl $38.15 60") == ("bought", ("SOXL", 38.15, 60))
+    assert commands.parse("sold SOXL 38.61") == ("sold", ("SOXL", 38.61))
+    for bad in ("bought SOXL", "bought SOXL abc", "sold SOXL 38.6 75", "bought SOXL 38.15 -5", "sold SOXL 0"):
+        assert commands.parse(bad)[0] is None, bad
+
+
+def _desk(tmp_path, verdicts=()):
+    pushes = []
+    c = commands.Commands(FakeScanner(), lambda: NOW, lambda t, b, priority="default": pushes.append((t, b)))
+    c.positions_path = tmp_path / "positions.toml"
+    c.verdicts_path = tmp_path / "verdicts.jsonl"
+    c.verdicts_path.write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+    return c, pushes
+
+
+GO = {"ticker": "SOXL", "lane": "scalp", "verdict": "GO", "time": "2026-12-22T13:37:01-06:00",
+      "ticket": {"shares": 75, "entry": 38.17, "stop": 37.51, "target": 38.63, "risk": 49.5}}
+
+
+def test_bought_uses_go_ticket_then_sold_records_pnl(tmp_path):
+    import positions as pos
+    c, pushes = _desk(tmp_path, [GO])
+    c.do_bought("SOXL", 38.15)
+    p = pos.load(c.positions_path)["position"][0]
+    # stop kept from the ticket, target = fill x 1.012 = 38.6078 -> 38.61, shares from the ticket
+    assert (p["shares"], p["entry"], p["stop"], p["target"], p["lane"]) == (75, 38.15, 37.51, 38.61, "scalp")
+    title, body = pushes[-1]
+    assert title == "Logged: bought 75 SOXL @ 38.15 (scalp)"
+    assert "risk $48.00" in body and "target 38.61 / stop 37.51" in body      # (38.15-37.51) x 75 = 48.00
+    c.do_sold("SOXL", 38.61)
+    title, body = pushes[-1]
+    assert title == "Logged: sold 75 SOXL @ 38.61"
+    assert "+$34.50" in body and "+0.72R" in body                              # 0.46 x 75; 0.46 / 0.64
+    assert pos.load(c.positions_path)["position"] == []
+
+
+def test_bought_without_ticket_needs_shares(tmp_path):
+    import positions as pos
+    c, pushes = _desk(tmp_path)
+    c.do_bought("UPS", 111.4)
+    assert pushes[-1][0] == "Not logged: UPS" and pos.load(c.positions_path)["position"] == []
+    c.do_bought("UPS", 111.4, 50)
+    p = pos.load(c.positions_path)["position"][0]
+    assert (p["shares"], p["lane"], p["stop"]) == (50, "pullback", 0.0) and "no stop/target" in pushes[-1][1]
+
+
+def test_sold_unknown_and_risk_warning(tmp_path):
+    c, pushes = _desk(tmp_path, [GO])
+    c.do_sold("TQQQ", 50)
+    assert pushes[-1][0] == "Not logged: TQQQ"
+    c.do_bought("SOXL", 38.15, 100)                                            # 0.64 x 100 = $64 > $50
+    assert "over the $50 limit" in pushes[-1][1]

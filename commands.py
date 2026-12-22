@@ -4,9 +4,13 @@ Commands (case doesn't matter):
     status              scanner health, market, MUU levels, agent reviews left
     scan                a fresh scalp scan, top setups with what failed
     check TICKER [LANE] full agent review (GO/NO + ticket); 5 a day, separate from the scanner's budget
+    bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from today's GO ticket
+    sold TICKER PRICE              log the exit: P&L and R go to the journal and ledger
 
 Replies go to the normal alerts topic, so they show up in the ntfy app like any alert.
-Read-only: nothing here can place, change or cancel an order. The topic name is random
+Nothing here can place, change or cancel an order: bought/sold only record what you
+already did on Fidelity (positions.toml, the journal and LEDGER.md), and each one is
+confirmed back to you. The topic name is random
 and lives in local.toml ([commands] topic), which is never committed.
 """
 import datetime as dt
@@ -25,6 +29,7 @@ HERE = Path(__file__).parent
 USAGE = HERE / "logs" / "command_usage.json"
 LANES = ("scalp", "pullback", "catalyst", "earnings")
 TICKER = re.compile(r"^[A-Z]{1,5}$")
+PRICE = re.compile(r"^\$?\d{1,6}(\.\d{1,4})?$")
 
 
 def new_topic():
@@ -45,6 +50,14 @@ def parse(text):
         if not TICKER.match(t) or (lane and lane not in LANES):
             return None, "bad ticker or lane"
         return "check", (t, lane)
+    if cmd in ("bought", "sold") and len(words) in (3, 4) and not (cmd == "sold" and len(words) == 4):
+        t, px = words[1].upper().lstrip("$"), words[2]
+        sh = words[3] if len(words) == 4 else None
+        if not TICKER.match(t) or not PRICE.match(px) or float(px.lstrip("$")) <= 0:
+            return None, "bad ticker or price"
+        if sh is not None and not (sh.isdigit() and 0 < int(sh) <= 100000):
+            return None, "bad share count"
+        return cmd, (t, float(px.lstrip("$"))) + ((int(sh),) if sh else ())
     return None, "unknown command"
 
 
@@ -74,6 +87,7 @@ class Commands:
         self.s, self.now_fn, self.push = scanner, now_fn, push
         self.lock = threading.Lock()
         self.last = 0.0
+        self.positions_path = self.verdicts_path = None      # tests point these at temp files
 
     def handle(self, text):
         cmd, args = parse(text)
@@ -96,6 +110,7 @@ class Commands:
 
     def do_help(self):
         self.push("Desk commands", "status · scan · check TICKER [lane]\n"
+                  "bought TICKER PRICE [SHARES] · sold TICKER PRICE\n"
                   "check uses a full agent review (about a minute), "
                   f"{self.s.cfg.get('commands', {}).get('checks_per_day', 5)} a day.")
 
@@ -173,6 +188,83 @@ class Commands:
         w = sc.windows(now, cfg)
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
         self.push(title, body, priority="high" if v["verdict"] == "GO" else "default")
+
+    def do_bought(self, ticker, price, shares=None):
+        import positions as pos
+        import scanner as sc
+        cfg, now = self.s.cfg, self.now_fn()
+        go = todays_go(ticker, now.date(), self.verdicts_path)
+        scalp_names = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
+        notes = []
+        if go:
+            k, lane = go["ticket"], go["lane"]
+            shares = shares or int(k["shares"])
+            stop = float(k["stop"])
+            # scalps: keep the ticket's stop, target = fill x 1.012 (the ticket's "different fill?" rule)
+            target = round(price * (1 + cfg["scalp"]["target_pct"] / 100), 2) if lane == "scalp" else float(k["target"])
+            if price > k["entry"] * 1.005:
+                notes.append(f"Fill {price:.2f} is above the ticket's {k['entry']:.2f} limit.")
+        else:
+            lane = "scalp" if ticker in scalp_names else "pullback"
+            stop = target = 0.0
+            notes.append(f"No GO ticket for {ticker} today, so no stop/target was set: add them on the dashboard.")
+            if not shares:
+                return self.push(f"Not logged: {ticker}", f"No GO ticket today to take the share count from. "
+                                 f"Send the price, a space, then shares, e.g. {price:.2f} 50.")
+        if stop >= price:
+            notes.append(f"Stop {stop:.2f} is at or above the fill: check it on Fidelity.")
+        pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), **self.pos_kw())
+        risk = (price - stop) * shares if 0 < stop < price else None
+        cap = cfg["scalp"]["max_risk"] if lane == "scalp" else cfg["pullback"]["max_risk"]
+        if risk is not None and risk > cap + 0.005:
+            notes.append(f"Risk {sc.money_str(risk)} is over the ${cap:,.0f} limit for this lane.")
+        lines = [f"Cost ${shares * price:,.2f}" + (f" · risk ${risk:,.2f}" if risk is not None else "")]
+        if stop or target:
+            lines.append(f"OCO on Fidelity: target {target:.2f} / stop {stop:.2f} (plain stop)."
+                         + (f" Flat by {sc.clock(sc.windows(now, cfg)['flat'])} CT." if lane == "scalp" and sc.windows(now, cfg) else ""))
+        self.push(f"Logged: bought {shares} {ticker} @ {price:.2f} ({lane})", "\n".join(lines + notes))
+
+
+    def do_sold(self, ticker, price):
+        import positions as pos
+        import scanner as sc
+        kw = self.pos_kw()
+        held = [p for p in pos.load(**kw)["position"] if p["ticker"] == ticker]
+        if not held:
+            return self.push(f"Not logged: {ticker}", f"{ticker} isn't an open position on the desk.")
+        p = held[0]
+        pos.close(ticker, price, **kw)
+        pnl = (price - p["entry"]) * p["shares"]
+        risk = p.get("orig_stop", p["stop"])
+        r = (price - p["entry"]) / (p["entry"] - risk) if 0 < risk < p["entry"] else None
+        lines = [f"P&L {sc.money_str(pnl)}" + (f" ({r:+.2f}R)" if r is not None else "")
+                 + f" = ({price:.2f} - {p['entry']:.2f}) x {p['shares']}"]
+        if p["lane"] == "scalp":
+            lines.append(f"Scalps today: {sc.money_str(pos.realized_today('scalp', self.now_fn().date(), **kw))}")
+        self.push(f"Logged: sold {p['shares']} {ticker} @ {price:.2f}", "\n".join(lines))
+
+
+    def pos_kw(self):
+        return {"path": self.positions_path} if self.positions_path else {}
+
+
+def todays_go(ticker, today, path=None):
+    """The latest GO verdict for ticker today (logs/verdicts.jsonl), or None."""
+    path = Path(path or HERE / "logs" / "verdicts.jsonl")
+    best = None
+    try:
+        for ln in path.read_text().splitlines():
+            try:
+                v = json.loads(ln)
+            except ValueError:
+                continue
+            if v.get("ticker") == ticker and v.get("verdict") == "GO" and v.get("ticket") \
+                    and str(v.get("time", "")).startswith(today.isoformat()):
+                best = v
+    except OSError:
+        pass
+    return best
+
 
 
 def listen(cfg, handle, stop=None, opener=None, sleep=time.sleep):
