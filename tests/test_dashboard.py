@@ -126,15 +126,19 @@ def test_agent_reviews_card(tmp_path, monkeypatch):
         "reason": "Liquidity MUST failed: 81k shares", "ticket": None, "problems": [],
         "verifier": {"checks": [{"name": "5-min bar volume", "kind": "MUST", "value": "81k sh", "pass": False}]},
         "news": {"earnings_date": None}}) + "\n")
-    (tmp_path / "agent_events.jsonl").write_text(
-        json.dumps({"time": "2026-12-22T09:01:00-06:00", "ticker": "TECS", "lane": "scalp",
-                    "why": "scanner 7/10, below the 8/10 review bar"}) + "\n")
+    (tmp_path / "agent_events.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [
+        {"time": "2026-12-22T09:01:00-06:00", "ticker": "TECS", "lane": "scalp",
+         "why": "scanner 7/10, below the 8/10 review bar"},
+        {"time": "2026-12-22T08:40:00-06:00", "ticker": "SPXS", "lane": "scalp",   # reviewed at 8:45 after this
+         "why": "scanner 7/10, below the 8/10 review bar"},
+        {"time": "2026-12-22T09:02:00-06:00", "ticker": "TNA", "lane": "scalp", "why": "repeat: NO at 8:50"}]))
     agents.take_slot(cfg, day, tmp_path / "agent_usage.json", "scalp",
                      dt.datetime(2026, 12, 22, 8, 46, tzinfo=scanner.CT), None)
     h = dashboard.agent_reviews_html(cfg, day, dt.datetime(2026, 12, 22, 9, 5, tzinfo=scanner.CT))
     assert "<b>1</b> of 21 reviews used" in h
     assert "SPXS scalp 8/10" in h and "81k sh" in h and "✗" in h
     assert "TECS</b> scalp · scanner 7/10, below the 8/10 review bar" in h
+    assert "SPXS</b> scalp · scanner" not in h and "TNA</b>" not in h      # reviewed later / repeat
 
 
 def test_scorecard_card(tmp_path, monkeypatch):

@@ -245,7 +245,11 @@ def agent_reviews_html(cfg, today, now=None):
             f"<span>scalps {scalp_used}/{b['scalp']} unlocked ({b['scalp_total']} max){e(nxt_txt)}</span>"
             f"<span>swings {u['by_kind'].get('swing', 0)} · ideas {u['by_kind'].get('idea', 0)}/{b['idea']}</span></div>")
     cards = []
-    for v in reversed(_today_jsonl("verdicts.jsonl", today)):
+    verdicts = _today_jsonl("verdicts.jsonl", today)
+    reviewed = {}                                   # (ticker, lane) -> time of its latest review
+    for v in verdicts:
+        reviewed[(v["ticker"], v["lane"])] = max(reviewed.get((v["ticker"], v["lane"]), ""), v["time"])
+    for v in reversed(verdicts):
         go = v.get("verdict") == "GO"
         rows = "".join(
             f"<tr><td><span class='tag {'must' if c.get('kind') == 'MUST' else 'grade'}'>{e(str(c.get('kind', '')))}</span></td>"
@@ -270,8 +274,11 @@ def agent_reviews_html(cfg, today, now=None):
     latest = {}
     for ev in _today_jsonl("agent_events.jsonl", today):
         latest[(ev["ticker"], ev["lane"])] = ev
-    held = sorted(latest.values(), key=lambda x: x["time"], reverse=True)[:12]
-    held_html = ("<div class=sub style='margin-top:10px'>Not reviewed (latest per ticker):</div><ul class=plain>" +
+    # only setups that never got a look: drop repeats of a review, and skips a later review covered
+    held = [ev for k, ev in latest.items()
+            if not ev["why"].startswith("repeat") and reviewed.get(k, "") <= ev["time"]]
+    held = sorted(held, key=lambda x: x["time"], reverse=True)[:12]
+    held_html = ("<div class=sub style='margin-top:10px'>Not reviewed today (latest per ticker):</div><ul class=plain>" +
                  "".join(f"<li><span class=sub>{e(x['time'][11:16])}</span> <b>{e(x['ticker'])}</b> {e(x['lane'])} · "
                          f"{e(x['why'])}</li>" for x in held) + "</ul>") if held else ""
     body = "".join(cards) or "<div class=sub>No agent reviews yet today.</div>"
