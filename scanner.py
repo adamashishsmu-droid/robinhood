@@ -258,6 +258,15 @@ class Scanner:
             return False
         a = self.cfg.get("agents", {})
         key = (r.ticker, lane)
+        w = windows(now, self.cfg)
+        window = (w["first_entry"], w["last_entry"]) if w else None
+        # only real candidates get a review: 8+ on the scanner (scalps need 9 after 1:00 CT)
+        floor = a.get("min_scanner_score", 8)
+        if lane == "scalp":
+            floor = max(floor, rules.needed_score(now, self.cfg, heads_up=False))
+        if r.score < floor:
+            agents.log_event(r.ticker, lane, f"scanner {r.score}/10, below the {floor}/10 review bar", now)
+            return True
         with self._agent_lock:
             last = self.agent_last.get(key)
             if last:
@@ -266,9 +275,18 @@ class Scanner:
                 if verdict == "pending" or (fresh and r.score <= score):
                     log.info("agents: skip %s %s (%s at %s, scanner %s/10, now %s/10)",
                              r.ticker, lane, verdict, clock(t), score, r.score)
+                    agents.log_event(r.ticker, lane, f"repeat: {verdict} at {clock(t)}", now)
                     return True
-            if not agents.take_slot(self.cfg, now.date()):
-                self._agent_limit_reached(r, lane, now)
+            kind = "scalp" if lane == "scalp" else "swing"
+            ok, why = agents.take_slot(self.cfg, now.date(), kind=kind, now=now, window=window)
+            if not ok:
+                if why == "paced":
+                    used = agents._usage(now.date())["by_kind"].get("scalp", 0)
+                    nxt = agents.next_scalp_slot(self.cfg, used, window)
+                    agents.log_event(r.ticker, lane, "held for pacing" + (f", next scalp review opens {clock(nxt)}"
+                                                                          if nxt else ""), now)
+                else:
+                    self._agent_limit_reached(r, lane, now)
                 return True
             self.agent_last[key] = (now, r.score, "pending")
         fails = [n for n, ok, _ in r.musts + r.grades if not ok]
@@ -306,8 +324,7 @@ class Scanner:
                         f"All {self.cfg.get('agents', {}).get('daily_cap', 15)} agent reviews are used. More setups "
                         "will be listed on the dashboard (Today's alerts) without a notification.\n\n" + body,
                         priority="default", tags="hourglass")
-        else:
-            alerts.record(title, body)
+        agents.log_event(r.ticker, lane, "daily agent limit reached", now)
         log.info("agents: limit reached, %s %s listed on the dashboard only", r.ticker, lane)
 
     def brief_job(self, now, push=True):

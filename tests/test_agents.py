@@ -82,11 +82,29 @@ def test_daily_cap(tmp_path):
     p = tmp_path / "u.json"
     cfg = {"agents": {"daily_cap": 2}}
     day = dt.date(2026, 12, 21)
-    assert agents.take_slot(cfg, day, p) and agents.take_slot(cfg, day, p)
-    assert not agents.take_slot(cfg, day, p)
-    assert agents.take_slot(cfg, day + dt.timedelta(days=1), p)           # new day resets
+    assert agents.take_slot(cfg, day, p)[0] and agents.take_slot(cfg, day, p)[0]
+    assert agents.take_slot(cfg, day, p) == (False, "cap")
+    assert agents.take_slot(cfg, day + dt.timedelta(days=1), p)[0]        # new day resets
 
 
+def test_scalp_reviews_are_paced_across_the_day(tmp_path):
+    p = tmp_path / "u.json"
+    cfg = {"agents": {"daily_cap": 18, "idea_reviews": 3, "swing_reserve": 3, "scalp_burst": 2}}
+    day = dt.date(2026, 12, 22)
+    open_, close = (dt.datetime(2026, 12, 22, 8, 45, tzinfo=scanner.CT),
+                    dt.datetime(2026, 12, 22, 14, 10, tzinfo=scanner.CT))
+    win = (open_, close)
+    take = lambda t, kind="scalp": agents.take_slot(cfg, day, p, kind, t, win)
+    assert take(open_)[0] and take(open_)[0]                              # 2 at the open
+    assert take(open_ + dt.timedelta(minutes=10)) == (False, "paced")     # this morning's problem, fixed
+    nxt = agents.next_scalp_slot(cfg, 2, win)
+    assert open_ < nxt < open_ + dt.timedelta(minutes=40)                 # 12 over 325 min: one every ~32 min
+    assert take(nxt)[0]
+    assert take(open_ + dt.timedelta(minutes=12), "swing")[0]             # swings aren't paced
+    for _ in range(9):
+        assert take(close)[0]                                             # rest available by 2:10
+    assert take(close) == (False, "cap")                                  # 12 scalp reviews max
+    assert agents.budget(cfg, open_ + (close - open_) / 2, win)["scalp"] == 7   # half way: 2 + floor(10*0.5)
 def test_parse_json_from_chatty_reply():
     assert agents.parse_json('Here you go:\n{"verdict": "NO", "score": 6}') == {"verdict": "NO", "score": 6}
 
@@ -112,7 +130,7 @@ import rules  # noqa: E402
 
 def handoff(tmp_path, monkeypatch, verdict="NO", cap=15):
     cfg = dict(CFG)
-    cfg["agents"] = dict(CFG["agents"], daily_cap=cap)
+    cfg["agents"] = dict(CFG["agents"], daily_cap=cap, idea_reviews=0, swing_reserve=0, scalp_burst=cap)
     s = scanner.Scanner(cfg, done_path=tmp_path / "done.txt")
     s.agent_last.clear()
     s._start = lambda fn: fn()                                   # run reviews inline
@@ -121,7 +139,7 @@ def handoff(tmp_path, monkeypatch, verdict="NO", cap=15):
     monkeypatch.setattr(scanner.agents, "LOGS", tmp_path)
     monkeypatch.setattr(scanner.agents, "_usage_file", lambda: tmp_path / "usage.json")
     monkeypatch.setattr(scanner.alerts, "push", lambda c, t, b, **k: pushes.append((t, k.get("priority"))))
-    monkeypatch.setattr(scanner.alerts, "record", lambda t, b: recorded.append(t))
+    monkeypatch.setattr(scanner.agents, "log_event", lambda t, l, why, now, path=None: recorded.append((t, why)))
 
     def fake_review(c, ticker, lane, note, now, scanner_score=None):
         reviews.append(ticker)
@@ -137,37 +155,46 @@ def res(ticker, score):
 
 def test_no_repeat_review_within_an_hour(tmp_path, monkeypatch):
     s, pushes, _, reviews = handoff(tmp_path, monkeypatch)
-    assert s._send_to_agents(res("SOXS", 7), "scalp", NOW)
-    assert s._send_to_agents(res("SOXS", 7), "scalp", NOW + dt.timedelta(minutes=30))   # skipped
-    assert s._send_to_agents(res("SOXS", 8), "scalp", NOW + dt.timedelta(minutes=35))   # score went up
-    assert s._send_to_agents(res("SOXS", 8), "scalp", NOW + dt.timedelta(minutes=100))  # hour passed
+    t0 = NOW.replace(hour=9)
+    assert s._send_to_agents(res("SOXS", 8), "scalp", t0)
+    assert s._send_to_agents(res("SOXS", 8), "scalp", t0 + dt.timedelta(minutes=30))    # skipped
+    assert s._send_to_agents(res("SOXS", 9), "scalp", t0 + dt.timedelta(minutes=35))    # score went up
+    assert s._send_to_agents(res("SOXS", 9), "scalp", t0 + dt.timedelta(minutes=100))   # hour passed
     assert reviews == ["SOXS", "SOXS", "SOXS"]
     assert agents.used_today(NOW.date(), tmp_path / "usage.json") == 3                  # skips cost nothing
 
 
 def test_no_is_silent_go_buzzes(tmp_path, monkeypatch):
     s, pushes, _, _ = handoff(tmp_path, monkeypatch, verdict="NO")
-    s._send_to_agents(res("TZA", 7), "scalp", NOW)
+    s._send_to_agents(res("TZA", 8), "scalp", NOW.replace(hour=9))
     assert pushes[-1][1] == "low"
     s, pushes, _, _ = handoff(tmp_path / "b", monkeypatch, verdict="GO")
-    s._send_to_agents(res("TZA", 8), "scalp", NOW)
+    s._send_to_agents(res("TZA", 8), "scalp", NOW.replace(hour=9))
     assert pushes[-1][1] == "high"
 
 
 def test_one_notice_at_the_limit_then_dashboard_only(tmp_path, monkeypatch):
     s, pushes, recorded, reviews = handoff(tmp_path, monkeypatch, cap=1)
-    assert s._send_to_agents(res("A", 7), "scalp", NOW)               # uses the only slot
-    assert s._send_to_agents(res("B", 7), "scalp", NOW)               # limit: one notice
-    assert s._send_to_agents(res("C", 7), "scalp", NOW)               # dashboard only
-    assert s._send_to_agents(res("D", 7), "scalp", NOW)
+    t = NOW.replace(hour=9)
+    for tk in "ABCD":
+        assert s._send_to_agents(res(tk, 8), "scalp", t)
     assert reviews == ["A"]
-    titles = [t for t, _ in pushes]
+    titles = [x for x, _ in pushes]
     assert titles.count("Agent limit reached for today") == 1 and len(pushes) == 2
-    assert recorded == ["Not reviewed (daily agent limit): C scalp ~7/10",
-                        "Not reviewed (daily agent limit): D scalp ~7/10"]
+    assert recorded == [("B", "daily agent limit reached"), ("C", "daily agent limit reached"),
+                        ("D", "daily agent limit reached")]
+
+
+def test_below_bar_setups_are_not_reviewed(tmp_path, monkeypatch):
+    s, pushes, recorded, reviews = handoff(tmp_path, monkeypatch)
+    assert s._send_to_agents(res("SQQQ", 7), "scalp", NOW.replace(hour=9))         # 7: dashboard only
+    assert s._send_to_agents(res("SQQQ", 8), "scalp", NOW.replace(hour=13, minute=30))  # after 1:00 needs 9
+    assert reviews == [] and pushes == []
+    assert recorded[0] == ("SQQQ", "scanner 7/10, below the 8/10 review bar")
+    assert recorded[1] == ("SQQQ", "scanner 8/10, below the 9/10 review bar")
 
 
 def test_agents_off_falls_back_to_heads_up(tmp_path, monkeypatch):
     s, *_ = handoff(tmp_path, monkeypatch)
     monkeypatch.setattr(scanner.agents, "enabled", lambda c: False)
-    assert s._send_to_agents(res("X", 7), "scalp", NOW) is False
+    assert s._send_to_agents(res("X", 8), "scalp", NOW) is False

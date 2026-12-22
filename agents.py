@@ -103,37 +103,98 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
     return parse_json(env.get("result"))
 
 
-# ---------- usage cap ----------
+# ---------- daily budget (paced so reviews last the whole day) ----------
 def _usage_file():
     return LOGS / "agent_usage.json"
 
 
-def used_today(today=None, path=None):
-    today = (today or dt.date.today()).isoformat()
+def _usage(today, path=None):
     try:
         u = json.loads(Path(path or _usage_file()).read_text())
-        return u.get("count", 0) if u.get("date") == today else 0
+        if u.get("date") == today.isoformat():
+            u.setdefault("by_kind", {})
+            return u
     except (OSError, ValueError):
-        return 0
+        pass
+    return {"date": today.isoformat(), "count": 0, "by_kind": {}}
 
 
-def take_slot(cfg, today=None, path=None):
-    """True (and counts one) if a review is allowed under today's cap."""
+def used_today(today=None, path=None):
+    return _usage(today or dt.date.today(), path)["count"]
+
+
+def budget(cfg, now, window=None):
+    """How many reviews each kind may have used by `now`.
+    window = (start, end) of the scalp window; scalp reviews unlock evenly across it."""
+    a = cfg.get("agents", {})
+    cap = a.get("daily_cap", 18)
+    ideas = a.get("idea_reviews", 3)
+    reserve = a.get("swing_reserve", 3)
+    burst = a.get("scalp_burst", 2)
+    scalp_total = max(0, cap - ideas - reserve)
+    frac = 1.0
+    if window:
+        start, end = window
+        span = (end - start).total_seconds()
+        frac = 0.0 if now <= start else 1.0 if now >= end or span <= 0 else (now - start).total_seconds() / span
+    scalp_now = min(scalp_total, burst + math.floor(round((scalp_total - burst) * frac, 9)))
+    return {"cap": cap, "idea": ideas, "scalp": scalp_now, "scalp_total": scalp_total, "swing_reserve": reserve}
+
+
+def take_slot(cfg, today=None, path=None, kind="swing", now=None, window=None):
+    """(True, "") and counts one if a review is allowed, else (False, "cap" | "paced").
+    Kinds: scalp (paced across the scalp window), swing (pullback/catalyst), idea (morning ideas)."""
     today = today or dt.date.today()
-    n = used_today(today, path)
-    if n >= cfg.get("agents", {}).get("daily_cap", 15):
-        return False
+    u = _usage(today, path)
+    b = budget(cfg, now or dt.datetime.now(), window)
+    used = u["by_kind"].get(kind, 0)
+    if u["count"] >= b["cap"]:
+        return False, "cap"
+    if kind == "scalp" and used >= b["scalp"]:
+        return False, "cap" if used >= b["scalp_total"] else "paced"
+    if kind == "idea" and used >= b["idea"]:
+        return False, "cap"
+    u["count"] += 1
+    u["by_kind"][kind] = used + 1
     p = Path(path or _usage_file())
     p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps({"date": today.isoformat(), "count": n + 1}))
-    return True
+    p.write_text(json.dumps(u))
+    return True, ""
+
+
+def next_scalp_slot(cfg, used, window):
+    """When the next scalp review unlocks (datetime) or None if the day's scalp budget is spent."""
+    if not window:
+        return None
+    a = cfg.get("agents", {})
+    b = budget(cfg, window[0], window)
+    total, burst = b["scalp_total"], a.get("scalp_burst", 2)
+    if used >= total or total <= burst:
+        return None
+    # smallest frac with burst + floor((total-burst)*frac) > used
+    need = (used - burst + 1) / (total - burst)
+    start, end = window
+    return start + (end - start) * max(0.0, min(1.0, need)) + dt.timedelta(seconds=1)
+
+
+def log_event(ticker, lane, why, now, path=None):
+    """Setups the agents did not review (below threshold, repeat, paced, limit) for the dashboard."""
+    try:
+        p = Path(path or LOGS / "agent_events.jsonl")
+        p.parent.mkdir(exist_ok=True)
+        with open(p, "a") as f:
+            f.write(json.dumps({"time": now.isoformat(), "ticker": ticker, "lane": lane, "why": why}) + "\n")
+    except OSError:
+        pass
 
 
 # ---------- risk manager (Python, never a model) ----------
 def risk_ticket(cfg, lane, entry, stop, target, book, ticker):
     """Shares, dollar risk and the hard limits. Returns (ticket or None, problems list)."""
     problems = []
-    lc = cfg["scalp"] if lane == "scalp" else cfg["pullback"] if lane == "pullback" else None
+    lc = {"scalp": cfg["scalp"], "pullback": cfg["pullback"], "catalyst": cfg.get("catalyst")}.get(lane)
+    if lane == "catalyst" and lc and "max_risk" not in lc:
+        lc = None
     if lc is None:
         return None, [f"no sizing rules for lane {lane}"]
     if not (entry and stop and entry > stop > 0):
@@ -151,14 +212,14 @@ def risk_ticket(cfg, lane, entry, stop, target, book, ticker):
         return None, problems + ["position size rounds to 0 shares"]
     risk = round(shares * risk_ps, 2)
     reward = round(shares * (target - entry), 2)
-    if lane == "pullback":
-        if any(p["lane"] == "pullback" for p in book["position"]):
+    if lane in ("pullback", "catalyst"):
+        if lane == "pullback" and any(p["lane"] == "pullback" for p in book["position"]):
             problems.append("a pullback swing is already open (one at a time)")
         open_risk = pos.swing_risk(book)
         cap = cfg["pullback"]["combined_risk_cap"]
         if open_risk + risk > cap:
             problems.append(f"lanes 2+4 risk would be ${open_risk + risk:,.2f} (cap ${cap:,.0f})")
-        if reward < cfg["pullback"]["min_r_to_t1"] * risk:
+        if lane == "pullback" and reward < cfg["pullback"]["min_r_to_t1"] * risk:
             problems.append(f"only {reward / risk:.1f}R to target (needs {cfg['pullback']['min_r_to_t1']}R)")
     return dict(shares=shares, entry=round(entry, 2), stop=round(stop, 2), target=round(target, 2),
                 risk=risk, reward=reward, cost=round(shares * entry, 2)), problems
