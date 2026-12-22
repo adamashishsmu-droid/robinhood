@@ -134,6 +134,11 @@ enabled = true
 atr_steps = [1, 2, 3]
 fade_fraction = 0.5      # after a 1+ ATR rally, warn once if it gives back half
 
+[commands]
+# Phone commands from iPhone Shortcuts: status, scan, check TICKER [lane]. The private topic
+# lives in local.toml ([commands] topic = "..."); replies come on the normal alerts topic.
+checks_per_day = 5               # full agent reviews from the phone, separate from [agents] daily_cap
+
 [agents]
 # Claude agent team (runs `claude -p` on this Mac, read-only tools only; see agents.py).
 # Each flagged setup is re-graded on Robinhood data and pushed as GO or NO.

@@ -44,6 +44,7 @@ import positions as pos
 import rules
 import scorecard
 import term
+import commands
 
 HERE = Path(__file__).parent
 CT = data.CT
@@ -460,6 +461,16 @@ class Scanner:
         except Exception:
             log.exception("%s failed; will retry next time", getattr(fn, "__name__", fn))
 
+    def start_commands(self, now_fn):
+        """Listen for phone commands (iPhone Shortcuts -> private ntfy topic) when one is set up."""
+        if not self.cfg.get("commands", {}).get("topic"):
+            return
+        cmd = commands.Commands(self, now_fn, lambda title, body, priority="default":
+                                alerts.push(self.cfg, title, body, priority=priority, tags="robot"))
+        handle = lambda text: threading.Thread(target=cmd.handle, args=(text,), daemon=True).start()
+        threading.Thread(target=commands.listen, args=(self.cfg, handle), daemon=True).start()
+        log.info("phone commands: listening (status, scan, check TICKER)")
+
     def run_forever(self, until_evening=False, now_fn=None, sleep=time.sleep):
         """Main loop. With until_evening=True (what the auto-start uses) it exits on a
         closed day and right after the evening check, so it only runs during market hours."""
@@ -468,6 +479,7 @@ class Scanner:
         now_fn = now_fn or (lambda: dt.datetime.now(CT))
         log.info("scanner started (all lanes)%s; Ctrl+C to stop",
                  ", will stop after the evening check" if until_evening else "")
+        self.start_commands(now_fn)
         while True:
             now = now_fn()
             w = windows(now, cfg)
