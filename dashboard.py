@@ -312,6 +312,33 @@ def scorecard_html():
             f"<th>R</th></tr></thead><tbody>{rows}</tbody></table></div></section>")
 
 
+def fmt_r(x):
+    return "—" if x is None else f"{x:+.2f}R"
+
+
+def results_html(positions_path=None):
+    """Realized results from the trade journal (closed trades with an exit price)."""
+    e = html.escape
+    trades = pos.journal(positions_path or pos.PATH)
+    if not trades:
+        return ("<div class='card empty'>No closed trades with an exit price yet. When you sell, enter the exit "
+                "price on the position card and results show up here.</div>")
+    res = pos.results(trades)
+    rows = "".join(
+        f"<tr><td><b>{e(k)}</b></td><td>{r['n']}</td><td>{r['win_rate']}%</td>"
+        f"<td class={'up' if r['pnl'] >= 0 else 'down'}>{money(r['pnl'])}</td>"
+        f"<td>{money(r['avg_win'])}</td><td>{money(r['avg_loss'])}</td>"
+        f"<td>{fmt_r(r['avg_r'])}</td></tr>"
+        for k, r in res.items())
+    last = "".join(
+        f"<li><span class=sub>{e(t['date'])}</span> <b>{e(t['ticker'])}</b> {e(t['lane'])} · {t['shares']} @ "
+        f"{t['entry']:.2f} → {t['exit']:.2f} <span class={'up' if t['pnl'] >= 0 else 'down'}>{money(t['pnl'])}</span></li>"
+        for t in reversed(trades[-8:]))
+    return (f"<section class=card><div class=table-wrap><table class=ledger><thead><tr><th>Lane</th><th>Trades</th>"
+            f"<th>Win rate</th><th>P&amp;L</th><th>Avg win</th><th>Avg loss</th><th>Avg R</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div><div class=sub>Recent</div><ul class=plain>{last}</ul></section>")
+
+
 def rules_html(path=None):
     """RULES.md as one tap-to-open card per section."""
     e = html.escape
@@ -422,8 +449,15 @@ class App:
             return f"Added {args[0].upper()}."
         if name == "close":
             t = tickers(f.get("ticker"))[0]
-            pos.close(t, path=p)
-            return f"Closed {t}."
+            x = (f.get("exit") or "").strip()
+            if x:
+                float(x)
+            pos.close(t, x or None, path=p)
+            return f"Sold {t}" + (f" at {float(x):.2f}. Logged in the journal and ledger." if x else ".")
+        if name == "move-stop":
+            t = tickers(f.get("ticker"))[0]
+            pos.move_stop(t, float(f.get("stop")), path=p)
+            return f"{t} stop moved to {float(f.get('stop')):.2f}. Logged in the ledger."
         if name == "unwatch":
             t = tickers(f.get("ticker"))[0]
             pos.remove_watch(t, path=p)
@@ -507,9 +541,15 @@ class App:
   </div>
   {gauge}{bracket}
   <div class=pos-foot><span class=sub>{e(opened)}{'' if p['stop'] or p['target'] else ' · no stop/target'}</span>
-    <form method=post action=/api/close onsubmit="return confirm('Remove {e(t)} from the scanner? Do this after you sell it on Fidelity.')">
+  </div>
+  <div class=pos-actions>
+    <form method=post action=/api/close class=inline-form onsubmit="return confirm('Record {e(t)} as sold? Do this after it fills on Fidelity.')">
       <input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
-      <button class=ghost>Sold it</button></form></div>
+      <input name=exit placeholder="Exit price" inputmode=decimal required><button class=ghost>Sold it</button></form>
+    {f"""<form method=post action=/api/move-stop class=inline-form><input type=hidden name=from value=page>
+      <input type=hidden name=ticker value='{e(t)}'><input name=stop placeholder="New stop" inputmode=decimal required>
+      <button class=ghost>Move stop</button></form>""" if p['stop'] > 0 else ""}
+  </div>
 </article>""")
         pos_html = "".join(cards) or "<div class='card empty'>No positions. Add a fill below and the scanner will watch it.</div>"
 
@@ -628,6 +668,8 @@ class App:
 <main>
   <h2>Positions <span class=sub>swing risk ${risk:,.0f} of ${cap:,.0f}</span></h2>
   {pos_html}
+  <h2>Results <span class=sub>closed trades</span></h2>
+  {results_html(self.ppath)}
   <h2>Agent reviews</h2>
   {agent_reviews_html(self.cfg, today)}
   <h2>Agent scorecard</h2>
@@ -746,6 +788,7 @@ background:linear-gradient(90deg,var(--down-bg),var(--card2) 40%,var(--card2) 60
 .bracket .fill{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:color-mix(in srgb,var(--earnings) 35%,transparent)}
 .bracket .entry{position:absolute;top:-4px;bottom:-4px;width:2px;margin-left:-1px;background:var(--muted)}
 .bracket .now{position:absolute;top:50%;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:var(--text);border:2px solid var(--card)}
+.pos-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px} .pos-actions .inline-form{flex:1;min-width:180px;margin:0}
 .pos-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
 .alerts{display:flex;flex-direction:column;gap:6px}
 .alert{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--hold);border-radius:12px;box-shadow:var(--shadow)}

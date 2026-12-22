@@ -32,9 +32,8 @@ def intraday_alerts(data, prices, cfg, already: set):
         if p["lane"] in ("catalyst", "pullback") and risk_ps > 0 and px >= p["entry"] + risk_ps:
             out.append((f"be:{t}", f"{t} +1R: move stop to {p['entry']:.2f}",
                         f"{t} {px:.2f} reached +1R ({p['entry'] + risk_ps:.2f}). Replace the OCO: same target "
-                        f"{p['target']:.2f}, stop {p['entry']:.2f} (plain stop). Then run:\n"
-                        f"python3 scanner.py --close {t} && python3 scanner.py --add {t} {p['lane']} "
-                        f"{p['shares']} {p['entry']} {p['entry']} {p['target']} {p['opened']}"))
+                        f"{p['target']:.2f}, stop {p['entry']:.2f} (plain stop). Then tap Move stop on the dashboard, or run:\n"
+                        f"python3 scanner.py --move-stop {t} {p['entry']}"))
     for w in data["watch"]:
         t, px = w["ticker"], prices.get(w["ticker"])
         if px is None:
@@ -161,8 +160,16 @@ def day_recap(data, prices, refs, todays_alerts, trades, checked, skipped, now, 
     lines += [f"{a['time'][11:16]} {a['title']}" for a in reversed(shown)] or ["none"]
 
     lines += ["", "TRADES TODAY"]
-    tl = [f"{'Bought' if act == 'opened' else 'Closed'} {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"
-          for act, t in trades]
+    def trade_line(act, t):
+        if act == "opened":
+            return f"Bought {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"
+        if act == "stop":
+            return f"Moved {t['ticker']} stop {t.get('old_stop', 0):.2f} -> {t['stop']:.2f}"
+        if "exit" in t:
+            return (f"Sold {t['ticker']} ({t['lane']}) {t['shares']} @ {t['exit']:.2f}: "
+                    f"{'-' if t['pnl'] < 0 else '+'}${abs(t['pnl']):,.2f}")
+        return f"Closed {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"
+    tl = [trade_line(act, t) for act, t in trades]
     lines += tl or ["none logged (add fills in the dashboard so the scanner watches them)"]
 
     lines += ["", "HOLDINGS"]

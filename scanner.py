@@ -9,7 +9,8 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --recap         today's progress recap (sent automatically at 2:30 CT)
   python3 scanner.py --positions     open positions with live P&L
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 [2026-12-17]
-  python3 scanner.py --close MUU
+  python3 scanner.py --close MUU 18.40   after you sold it (exit price feeds the journal)
+  python3 scanner.py --move-stop UPS 111.47
   python3 scanner.py --watch MU above 806 "MUU recovery level"
   python3 scanner.py --unwatch MU
   python3 scanner.py --skip UPS [DAYS]  stop alerting on a ticker you passed on (default 7 days)
@@ -776,7 +777,8 @@ def main():
     ap.add_argument("--recap", action="store_true", help="today's progress recap now (add --push to send it)")
     ap.add_argument("--positions", action="store_true", help="show positions with live P&L")
     ap.add_argument("--add", nargs="+", metavar="X", help="TICKER LANE SHARES ENTRY STOP TARGET [OPENED]")
-    ap.add_argument("--close", metavar="TICKER")
+    ap.add_argument("--close", nargs="+", metavar="X", help="TICKER [EXIT_PRICE] after you sold it")
+    ap.add_argument("--move-stop", nargs=2, metavar=("TICKER", "PRICE"), help="after you replaced the OCO")
     ap.add_argument("--watch", nargs="+", metavar="X", help="TICKER above|below LEVEL [note]")
     ap.add_argument("--unwatch", metavar="TICKER")
     ap.add_argument("--skip", nargs="+", metavar="X", help="TICKER [DAYS]: stop alerting on it (default 7 days)")
@@ -827,8 +829,12 @@ def main():
             print(f"Added {args.add[0].upper()}.")
             print_positions(s, now)
         elif args.close:
-            pos.close(args.close)
-            print(f"Closed {args.close.upper()}.")
+            pos.close(args.close[0], args.close[1] if len(args.close) > 1 else None)
+            print(f"Closed {args.close[0].upper()}" + (f" at {args.close[1]}." if len(args.close) > 1 else
+                  ". Tip: add the exit price (--close TICKER PRICE) so the journal records P&L."))
+        elif args.move_stop:
+            pos.move_stop(*args.move_stop)
+            print(f"{args.move_stop[0].upper()} stop is now {float(args.move_stop[1]):.2f}.")
         elif args.watch:
             if len(args.watch) < 3:
                 ap.error("--watch needs TICKER above|below LEVEL [note]")

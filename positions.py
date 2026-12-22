@@ -70,6 +70,11 @@ def trades_on(day, path=PATH):
     return out
 
 
+def _ledger(path, text):
+    import ledger
+    ledger.append(f"{dt.datetime.now():%H:%M} {text}", path=Path(path).parent / "LEDGER.md")
+
+
 def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
     if lane not in LANES:
         raise ValueError(f"lane must be one of {', '.join(LANES)}")
@@ -81,11 +86,16 @@ def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
         ticker=ticker, lane=lane, shares=int(shares), entry=float(entry), stop=float(stop),
         target=float(target), opened=opened or dt.date.today().isoformat()))
     save(data, path)
-    _log_trade(path, "opened", data["position"][-1])
+    p = data["position"][-1]
+    _log_trade(path, "opened", p)
+    stops = (f"OCO stop {p['stop']:.2f} / target {p['target']:.2f}" if p["stop"] or p["target"] else "no stop/target")
+    _ledger(path, f"Bought {p['shares']} {ticker} @ {p['entry']:.2f} ({lane}), {stops}. "
+                  f"Cost ${p['shares'] * p['entry']:,.2f}.")
     return data
 
 
-def close(ticker, path=PATH):
+def close(ticker, exit_price=None, path=PATH):
+    """Remove a position after you sold it. With exit_price, the journal records P&L and R."""
     data = load(path)
     gone = [p for p in data["position"] if p["ticker"] == ticker.upper()]
     data["position"] = [p for p in data["position"] if p["ticker"] != ticker.upper()]
@@ -93,8 +103,74 @@ def close(ticker, path=PATH):
         raise ValueError(f"{ticker.upper()} isn't in positions.toml")
     save(data, path)
     for p in gone:
-        _log_trade(path, "closed", p)
+        rec = dict(p)
+        if exit_price not in (None, ""):
+            x = float(exit_price)
+            rec["exit"] = x
+            rec["pnl"] = round((x - p["entry"]) * p["shares"], 2)
+            risk = p.get("orig_stop", p["stop"])
+            rec["r"] = round((x - p["entry"]) / (p["entry"] - risk), 2) if 0 < risk < p["entry"] else None
+            r_txt = f", {rec['r']:+.2f}R" if rec["r"] is not None else ""
+            _ledger(path, f"Sold {p['shares']} {p['ticker']} @ {x:.2f} ({p['lane']}): P&L "
+                          f"{'-' if rec['pnl'] < 0 else '+'}${abs(rec['pnl']):,.2f}{r_txt} "
+                          f"[({x:.2f} - {p['entry']:.2f}) x {p['shares']}].")
+        else:
+            _ledger(path, f"Removed {p['ticker']} ({p['lane']}) from tracking, no exit price given.")
+        _log_trade(path, "closed", rec)
     return data
+
+
+def move_stop(ticker, new_stop, path=PATH):
+    """Change a stop (for example to breakeven at +1R). Keeps the original stop for R math."""
+    data = load(path)
+    for p in data["position"]:
+        if p["ticker"] == ticker.upper():
+            p.setdefault("orig_stop", p["stop"])
+            old, p["stop"] = p["stop"], float(new_stop)
+            save(data, path)
+            _log_trade(path, "stop", dict(p, old_stop=old))
+            _ledger(path, f"Moved {p['ticker']} stop {old:.2f} -> {p['stop']:.2f} (OCO replaced on Fidelity).")
+            return data
+    raise ValueError(f"{ticker.upper()} isn't in positions.toml")
+
+
+def journal(path=PATH):
+    """Closed trades that have an exit price, oldest first."""
+    import json
+    out = []
+    try:
+        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
+            try:
+                t = json.loads(ln)
+            except ValueError:
+                continue
+            if t.get("action") == "closed" and "exit" in t:
+                out.append(t)
+    except OSError:
+        pass
+    return out
+
+
+def results(trades):
+    """{lane or 'all': stats} from journal() rows."""
+    groups = {"all": trades}
+    for t in trades:
+        groups.setdefault(t["lane"], []).append(t)
+    out = {}
+    for k, ts in groups.items():
+        wins = [t["pnl"] for t in ts if t["pnl"] > 0]
+        losses = [t["pnl"] for t in ts if t["pnl"] <= 0]
+        rs = [t["r"] for t in ts if t.get("r") is not None]
+        out[k] = {"n": len(ts), "wins": len(wins), "win_rate": round(len(wins) / len(ts) * 100) if ts else 0,
+                  "pnl": round(sum(t["pnl"] for t in ts), 2),
+                  "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
+                  "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
+                  "avg_r": round(sum(rs) / len(rs), 2) if rs else None}
+    return out
+
+
+def realized_today(lane, day, path=PATH):
+    return round(sum(t["pnl"] for t in journal(path) if t["lane"] == lane and t["date"] == day.isoformat()), 2)
 
 
 def swing_risk(data):

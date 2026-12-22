@@ -144,3 +144,20 @@ def test_scorecard_card(tmp_path, monkeypatch):
         "entry": 1, "stop": 0.9, "target": 1.2, "outcome": "stop", "exit": 0.9, "r": -1.0}}))
     h = dashboard.scorecard_html()
     assert "NO calls, if taken (avg R)" in h and "-1.00R" in h and "<b>SQQQ</b> scalp" in h
+
+
+def test_sold_with_exit_price_feeds_journal_and_ledger(tmp_path, monkeypatch):
+    app, p = make_app(tmp_path, monkeypatch)
+    ck = {"k": "secret-key"}
+    app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "nvda", "lane": "pullback", "shares": "10",
+                                        "entry": "100", "stop": "95", "target": "110"}, ck)
+    app.handle("POST", "/api/move-stop", {}, {"from": "page", "ticker": "NVDA", "stop": "100"}, ck)
+    s, h, _ = app.handle("POST", "/api/close", {}, {"from": "page", "ticker": "NVDA", "exit": "107.50"}, ck)
+    assert "Sold%20NVDA%20at%20107.50" in h["Location"]
+    j = pos.journal(p)
+    assert j[-1]["pnl"] == 75.0 and j[-1]["r"] == 1.5           # (107.5-100)*10; R uses the ORIGINAL stop 95
+    led = (tmp_path / "LEDGER.md").read_text()
+    assert "Bought 10 NVDA @ 100.00 (pullback)" in led and "Moved NVDA stop 95.00 -> 100.00" in led
+    assert "Sold 10 NVDA @ 107.50 (pullback): P&L +$75.00, +1.50R" in led
+    body = dashboard.results_html(p)
+    assert "pullback" in body and "100%" in body and "+$75.00" in body and "+1.50R" in body
