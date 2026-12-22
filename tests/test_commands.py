@@ -152,3 +152,14 @@ def test_bought_and_sold_through_handle(tmp_path):
     c.last = 0
     c.handle("sold SOXL 38.61")
     assert pushes[-1][0] == "Logged: sold 75 SOXL @ 38.61"
+
+
+def test_practice_ticker_writes_nothing(tmp_path):
+    import positions as pos
+    c, pushes = _desk(tmp_path)
+    c.handle("bought TEST 12.34 10")
+    assert pushes[-1][0] == "Test OK: bought 10 TEST @ 12.34" and "$123.40" in pushes[-1][1]
+    c.last = 0
+    c.handle("sold test 12.50")
+    assert pushes[-1][0] == "Test OK: sold TEST @ 12.50"
+    assert not c.positions_path.exists() or pos.load(c.positions_path)["position"] == []

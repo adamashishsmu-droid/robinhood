@@ -29,6 +29,7 @@ HERE = Path(__file__).parent
 USAGE = HERE / "logs" / "command_usage.json"
 LANES = ("scalp", "pullback", "catalyst", "earnings")
 TICKER = re.compile(r"^[A-Z]{1,5}$")
+TEST = "TEST"          # practice ticker for the Shortcuts: replies like a real fill, writes nothing
 PRICE = re.compile(r"^\$?\d{1,6}(\.\d{1,4})?$")
 
 
@@ -193,6 +194,12 @@ class Commands:
         import positions as pos
         import scanner as sc
         cfg, now = self.s.cfg, self.now_fn()
+        if ticker == TEST:
+            if not shares:
+                return self.push("Test: shares missing", "The shortcut sent no share count. Check the Text box order: "
+                                 "bought [stock] [price] [shares].")
+            return self.push(f"Test OK: bought {shares} TEST @ {price:.2f}",
+                             f"The shortcut works. Cost would be ${shares * price:,.2f}. Nothing was saved.")
         go = todays_go(ticker, now.date(), self.verdicts_path)
         scalp_names = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
         notes = []
@@ -234,6 +241,8 @@ class Commands:
     def do_sold(self, ticker, price):
         import positions as pos
         import scanner as sc
+        if ticker == TEST:
+            return self.push(f"Test OK: sold TEST @ {price:.2f}", "The shortcut works. Nothing was saved.")
         kw = self.pos_kw()
         held = [p for p in pos.load(**kw)["position"] if p["ticker"] == ticker]
         if not held:
