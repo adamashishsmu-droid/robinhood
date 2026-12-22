@@ -239,7 +239,8 @@ class Scanner:
             log.info("scalps paused: daily loss limit (%s)", money_str(lost))
             return results
         for r in results:
-            if r.ticket and r.score >= need and self._should_alert(r, now):
+            if r.ticket and r.score >= max(need, rules.needed_score(now, cfg, heads_up, r.ticker)) \
+                    and self._should_alert(r, now):
                 if heads_up:
                     title, body = rules.format_heads_up(r, "scalp")
                 else:
@@ -277,10 +278,11 @@ class Scanner:
         key = (r.ticker, lane)
         w = windows(now, self.cfg)
         window = (w["first_entry"], w["last_entry"]) if w else None
-        # only real candidates get a review: 8+ on the scanner (scalps need 9 after 1:00 CT)
+        # only real candidates get a review: swings 8+ on the scanner; scalps their lane bar
+        # (7, 8 after 1:00 CT, 9 for the single-stock ETFs in [scalp] strict_tickers)
         floor = a.get("min_scanner_score", 8)
         if lane == "scalp":
-            floor = max(floor, rules.needed_score(now, self.cfg, heads_up=False))
+            floor = rules.needed_score(now, self.cfg, heads_up=False, ticker=r.ticker)
         if r.score < floor:
             agents.log_event(r.ticker, lane, f"scanner {r.score}/10, below the {floor}/10 review bar", now)
             return True

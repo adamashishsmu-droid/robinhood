@@ -62,7 +62,11 @@ def test_market_against_costs_a_point():
     last = b["close"].iloc[-1]
     on = rules.apply_quote_and_ticket(rules.chart_checks("T", "bull", b, now, CFG), last - .01, last, "risk_on", now, CFG)
     off = rules.apply_quote_and_ticket(rules.chart_checks("T", "bull", b, now, CFG), last - .01, last, "risk_off", now, CFG)
-    assert off.score == on.score - 1
+    assert on.musts_pass and not off.musts_pass and ("Market", False) in [(n, p) for n, p, _ in off.musts]
+    mixed = rules.apply_quote_and_ticket(rules.chart_checks("T", "bull", b, now, CFG), last - .01, last, "mixed", now, CFG)
+    assert not mixed.musts_pass                                       # bull ETFs need risk-on
+    inv = rules.apply_quote_and_ticket(rules.chart_checks("T", "inverse", b, now, CFG), last - .01, last, "mixed", now, CFG)
+    assert ("Market", True) in [(n, p) for n, p, _ in inv.musts]     # inverse ETFs OK when not risk-on
 
 
 def test_wide_spread_blocks_ticket():
@@ -84,8 +88,11 @@ def test_sessions():
 
 
 def test_stricter_after_one():
-    assert rules.needed_score(dt.datetime(2026, 12, 22, 12, 59, tzinfo=CT), CFG) == 8
-    assert rules.needed_score(dt.datetime(2026, 12, 22, 13, 0, tzinfo=CT), CFG) == 9
+    assert rules.needed_score(dt.datetime(2026, 12, 22, 12, 59, tzinfo=CT), CFG) == 7
+    assert rules.needed_score(dt.datetime(2026, 12, 22, 13, 0, tzinfo=CT), CFG) == 8
+    # single-stock ETFs that lost in the backtest need 9 all day
+    assert rules.needed_score(dt.datetime(2026, 12, 22, 10, 0, tzinfo=CT), CFG, ticker="NVDL") == 9
+    assert rules.needed_score(dt.datetime(2026, 12, 22, 10, 0, tzinfo=CT), CFG, ticker="SQQQ") == 7
 
 
 def test_event_quiet():
@@ -99,7 +106,8 @@ def test_heads_up_mode_is_looser_and_short():
     b.iloc[-1, b.columns.get_loc("volume")] = 10.0          # Yahoo says tiny volume
     last = b["close"].iloc[-1]
     strict = rules.chart_checks("T", "bull", b, now, CFG)
-    assert "Volume" in [n for n, ok, _ in strict.musts if not ok]
+    assert "Volume" not in [n for n, _, _ in strict.musts]          # volume is reference only now
+    assert any("reference only" in w for w in strict.warnings)
     loose = rules.chart_checks("T", "bull", b, now, CFG, vwap_1m=last * 1.005, loose=True)  # 0.5% under VWAP
     assert loose.musts_pass
     rules.apply_quote_and_ticket(loose, last - 0.10, last, "risk_on", now, CFG, loose=True)  # wide spread
@@ -107,8 +115,8 @@ def test_heads_up_mode_is_looser_and_short():
     title, body = rules.format_heads_up(loose, "scalp")
     assert title.startswith("Check with Claude: T scalp")
     assert "Don't buy yet" in body and 'send: "check T scalp"' in body
-    assert rules.needed_score(now, CFG, heads_up=True) == 7
-    assert rules.needed_score(now.replace(hour=13), CFG, heads_up=True) == 8
+    assert rules.needed_score(now, CFG, heads_up=True) == 6
+    assert rules.needed_score(now.replace(hour=13), CFG, heads_up=True) == 7
 
 
 def _spread_ok(price, bid, ask):

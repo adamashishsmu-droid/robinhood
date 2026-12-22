@@ -28,6 +28,7 @@ import subprocess
 from pathlib import Path
 
 import positions as pos
+import rules
 
 HERE = Path(__file__).parent
 LOGS = HERE / "logs"
@@ -84,8 +85,9 @@ def parse_json(text):
     raise ValueError("no JSON in reply")
 
 
-def run_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
-    """One locked-down headless Claude call. Returns the parsed JSON reply."""
+def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=True):
+    """One locked-down headless Claude call. Returns the parsed JSON reply.
+    A reply with no JSON gets one retry that asks for the JSON only."""
     allowed = [t for t in tools if t not in BLOCKED]
     cmd = [claude_path(), "-p", prompt, "--model", model, "--permission-mode", "dontAsk",
            "--tools", builtin, "--no-session-persistence", "--output-format", "json",
@@ -100,7 +102,15 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
     env = json.loads(out.stdout)
     if env.get("is_error"):
         raise RuntimeError(str(env.get("result"))[:200])
-    return parse_json(env.get("result"))
+    try:
+        return parse_json(env.get("result"))
+    except ValueError:
+        log.warning("agent reply had no JSON%s: %s", ", retrying" if _retry else "",
+                    str(env.get("result"))[:300].replace("\n", " "))
+        if not _retry:
+            raise
+        return run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
+                          tools, model, timeout, builtin, _retry=False)
 
 
 # ---------- daily budget (paced so reviews last the whole day) ----------
@@ -299,7 +309,8 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
             news = {"summary": f"news check failed: {e}", "red_flags": ["news check failed"]}
     ticket, problems = risk_ticket(cfg, lane, verifier.get("entry"), verifier.get("stop"),
                                    verifier.get("target"), book, ticker)
-    min_score = 9 if lane == "scalp" and now.hour >= 13 else cfg["pullback"]["min_score"]
+    min_score = (rules.needed_score(now, cfg, ticker=ticker) if lane == "scalp"
+                 else cfg["pullback"]["min_score"])
     final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score), [],
                    a.get("model", "sonnet"), a.get("timeout_seconds", 240))
     verdict = str(final.get("verdict", "NO")).upper()
@@ -337,8 +348,11 @@ def format_verdict(v, cfg, flat_by=None):
         lines = [f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
                  f"OCO: target {k['target']:.2f} / stop {k['stop']:.2f} (plain stop, not stop-limit).",
                  f"Risk ${k['risk']:,.2f} · reward ${k['reward']:,.2f}."]
-        if lane == "scalp" and flat_by:
-            lines.append(f"Place the OCO within 60 s. Flat by {flat_by} CT.")
+        if lane == "scalp":
+            lines.append("Buy only if the spread is 1 cent right now. Use the limit, don't chase: "
+                         "no fill in about a minute, let it go.")
+            if flat_by:
+                lines.append(f"Place the OCO within 60 s. Flat by {flat_by} CT.")
     else:
         title = f"NO: {t} {lane} {v['score']}/10"
         lines = []

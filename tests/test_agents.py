@@ -73,8 +73,8 @@ def test_code_overrules_a_bad_go(tmp_path, monkeypatch):
     assert v["verdict"] == "NO" and "overruled" in v["reason"]
     v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO", musts=False), book=EMPTY)
     assert v["verdict"] == "NO"
-    late = NOW.replace(hour=13, minute=30)                                # scalp after 1:00 needs 9
-    v = agents.review(CFG, "X", "scalp", "", late, runner=fake_runner("GO", score=8), book=EMPTY)
+    late = NOW.replace(hour=13, minute=30)                                # scalp after 1:00 needs 8
+    v = agents.review(CFG, "X", "scalp", "", late, runner=fake_runner("GO", score=7), book=EMPTY)
     assert v["verdict"] == "NO"
 
 
@@ -187,11 +187,13 @@ def test_one_notice_at_the_limit_then_dashboard_only(tmp_path, monkeypatch):
 
 def test_below_bar_setups_are_not_reviewed(tmp_path, monkeypatch):
     s, pushes, recorded, reviews = handoff(tmp_path, monkeypatch)
-    assert s._send_to_agents(res("SQQQ", 7), "scalp", NOW.replace(hour=9))         # 7: dashboard only
-    assert s._send_to_agents(res("SQQQ", 8), "scalp", NOW.replace(hour=13, minute=30))  # after 1:00 needs 9
+    assert s._send_to_agents(res("SQQQ", 6), "scalp", NOW.replace(hour=9))         # 6: dashboard only
+    assert s._send_to_agents(res("SQQQ", 7), "scalp", NOW.replace(hour=13, minute=30))  # after 1:00 needs 8
+    assert s._send_to_agents(res("NVDL", 8), "scalp", NOW.replace(hour=9))         # single-stock ETF needs 9
     assert reviews == [] and pushes == []
-    assert recorded[0] == ("SQQQ", "scanner 7/10, below the 8/10 review bar")
-    assert recorded[1] == ("SQQQ", "scanner 8/10, below the 9/10 review bar")
+    assert recorded[0] == ("SQQQ", "scanner 6/10, below the 7/10 review bar")
+    assert recorded[1] == ("SQQQ", "scanner 7/10, below the 8/10 review bar")
+    assert recorded[2] == ("NVDL", "scanner 8/10, below the 9/10 review bar")
 
 
 def test_agents_off_falls_back_to_heads_up(tmp_path, monkeypatch):
@@ -284,3 +286,20 @@ def test_named_rule_break_keeps_no(tmp_path, monkeypatch):
     assert agents.review(CFG, "UPS", "catalyst", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)["verdict"] == "NO"
     # a 7 is never turned into a GO
     assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO", score=7), book=EMPTY)["verdict"] == "NO"
+
+
+def test_no_json_reply_retries_once(monkeypatch):
+    calls = []
+
+    class Out:
+        returncode, stderr = 0, ""
+
+        def __init__(self, text):
+            self.stdout = json.dumps({"is_error": False, "result": text})
+
+    def fake_run(cmd, **k):
+        calls.append(cmd[cmd.index("-p") + 1])
+        return Out("Here is my analysis, no JSON." if len(calls) == 1 else '{"ok": true}')
+    monkeypatch.setattr(agents.subprocess, "run", fake_run)
+    assert agents.run_claude("grade it", []) == {"ok": True}
+    assert len(calls) == 2 and "ONLY the JSON" in calls[1]

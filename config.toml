@@ -51,8 +51,8 @@ min_adx = 20.0
 max_spread_pct = 0.05            # or 1 cent (2 cents under $50, below)
 max_spread_cents_under_50 = 2    # stocks under $50 pass the spread MUST at 2 cents
 stale_ask_pct = 0.5              # a Yahoo ask this far from the last trade is stale; price off the last trade
-min_bar_shares = 100000
-min_bar_dollars = 3000000
+min_bar_shares = 100000          # reference only: no longer a MUST (Dec 22 backtest)
+min_bar_dollars = 3000000        # reference only
 rsi_low = 50
 rsi_high = 72
 min_relvol = 1.2
@@ -60,8 +60,11 @@ max_target_atr = 3.0
 vwap_close_call_pct = 0.2        # within this of VWAP: ticket says confirm on Fidelity
 heads_up_vwap_tolerance_pct = 1.0  # heads-up mode: allow price up to 1% under Yahoo's VWAP
 heads_up_score_slack = 1           # heads-up mode: alert one point below the real bar (7, or 8 after 1:00)
-min_score = 8
-stricter_after = "13:00"         # after this, need 9/10
+min_score = 7                    # Dec 22 backtest: 7s did as well as 8-10s once the market MUST is in
+stricter_after = "13:00"         # after this, need score_after
+score_after = 8
+strict_tickers = ["NVDL", "TSLL", "TSLQ", "MSTU", "ERY"]   # lost money in the 58-day backtest: need strict_score
+strict_score = 9
 
 # Intraday volume/VWAP source. Free keys from alpaca.markets go in local.toml:
 #   [alpaca]
@@ -135,7 +138,7 @@ fade_fraction = 0.5      # after a 1+ ATR rally, warn once if it gives back half
 # Claude agent team (runs `claude -p` on this Mac, read-only tools only; see agents.py).
 # Each flagged setup is re-graded on Robinhood data and pushed as GO or NO.
 enabled = true
-daily_cap = 18                   # reviews per day in total; after that, one notice and setups go to the dashboard
+daily_cap = 21                   # reviews per day in total; after that, one notice and setups go to the dashboard
 idea_reviews = 3                 # morning ideas reviewed at 8:40
 swing_reserve = 3                # kept for pullback/catalyst swings
 scalp_burst = 2                  # scalp reviews available at 8:45; the rest unlock evenly until 2:10

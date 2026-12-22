@@ -1,6 +1,6 @@
 # Lane rules
 
-MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every trade needs 8/10.
+MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every trade needs 8/10 (scalps: see Lane 1).
 
 ## Market check (every lane, first)
 - SPY and QQQ above VWAP and their 9 EMA (5-min) = risk-on. Both below = longs graded down 1.
@@ -11,13 +11,16 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - MUST: price above VWAP and no more than 5% above it.
 - MUST: 9 EMA above 20 EMA, price above both.
 - MUST: ADX(14) at least 20.
-- MUST: spread at most 0.05% or 1 cent (2 cents for stocks under $50); 5-min bar at least 100k shares or $3M.
+- MUST: spread at most 0.05% or 1 cent (2 cents for stocks under $50).
+- MUST: trade with the market: bull ETFs only when SPY and QQQ are risk-on; inverse ETFs only when the market is not risk-on.
 - GRADE: RSI 50-72.
 - GRADE: relative volume at least 1.2x.
 - GRADE: MACD histogram positive and not shrinking for 3 bars.
 - GRADE: stop at least 1 ATR under a higher low; target no more than 3 ATR away.
 - Trade: risk up to $50, target +1.2%, buy at ask + 5 cents, margin, OCO within 60 seconds.
-- Timing: no entries in the first 15 min; after 1:00 CT needs 9/10; flat by 2:25.
+- Score: 7/10 to trade; after 1:00 CT 8/10; NVDL, TSLL, TSLQ, MSTU and ERY need 9/10 all day.
+- Buying: only when the spread is 1 cent at that moment; use the limit price, don't chase. No fill in about a minute: let it go.
+- Timing: no entries in the first 15 min; flat by 2:25.
 
 ## Lane 2: Catalyst swing (about 1 week)
 - MUST: a named catalyst within about a week, and no earnings before the exit.

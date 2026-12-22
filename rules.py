@@ -1,7 +1,7 @@
 """Lane 1 (day-trade scalp) checks, copied from LEDGER.md "Checks per lane".
 
 MUST checks: any fail = no ticket.
-GRADE checks: start at 10, each fail costs 1 point. Market against the trade costs 1.
+GRADE checks: start at 10, each fail costs 1 point. Trading against the market is a MUST fail.
 Need >= 8/10 (>= 9/10 after 1:00 CT).
 """
 import math
@@ -97,11 +97,9 @@ def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_
     r.musts.append(("EMA", e9 > e20 and price > e9 and price > e20,
                     f"9 EMA {e9:.2f} / 20 EMA {e20:.2f}"))
     r.musts.append(("ADX", adx >= s["min_adx"], f"ADX {adx:.1f} (need {s['min_adx']})"))
-    vol_ok = bar_vol >= s["min_bar_shares"] or bar_dollars >= s["min_bar_dollars"]
-    if loose:   # Yahoo volume can't be trusted: show it, Claude checks the real number
-        r.warnings.append(f"Volume unchecked (Yahoo says {bar_vol:,.0f} sh)")
-    else:
-        r.musts.append(("Volume", vol_ok, f"last 5-min bar {bar_vol:,.0f} sh / ${bar_dollars/1e6:.1f}M"))
+    # No volume MUST (Dec 22 backtest: the 100k-share / $3M floor blocked trades without improving
+    # results; the spread MUST covers liquidity for a $4,000 order). Volume is shown for reference.
+    r.warnings.append(f"5-min bar volume {bar_vol:,.0f} sh / ${bar_dollars/1e6:.1f}M (reference only)")
 
     # GRADEs
     r.grades.append(("RSI", s["rsi_low"] <= rsi <= s["rsi_high"], f"RSI {rsi:.1f}"))
@@ -135,6 +133,10 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, l
         ask = r.price
         r.warnings.append("No live bid/ask from Yahoo: check the spread on Fidelity "
                           f"(must be <= {s['max_spread_pct']}%, or 1c; 2c under $50) before buying.")
+    # trade with the market: bull ETFs only when risk-on, inverse ETFs only when not risk-on
+    if mkt != "unknown":
+        with_mkt = mkt == "risk_on" if r.side == "bull" else mkt in ("risk_off", "mixed")
+        r.musts.append(("Market", with_mkt, f"{r.side} ETF, market {mkt}"))
     if not r.musts_pass:
         return r
 
@@ -171,9 +173,12 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, l
     return r
 
 
-def needed_score(now, cfg, heads_up=False):
-    h, m = map(int, cfg["scalp"]["stricter_after"].split(":"))
-    base = 9 if (now.hour, now.minute) >= (h, m) else cfg["scalp"]["min_score"]
+def needed_score(now, cfg, heads_up=False, ticker=None):
+    s = cfg["scalp"]
+    h, m = map(int, s["stricter_after"].split(":"))
+    base = s.get("score_after", 8) if (now.hour, now.minute) >= (h, m) else s["min_score"]
+    if ticker in s.get("strict_tickers", []):
+        base = max(base, s.get("strict_score", 9))
     return base - cfg["scalp"].get("heads_up_score_slack", 1) if heads_up else base
 
 

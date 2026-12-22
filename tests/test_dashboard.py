@@ -132,7 +132,7 @@ def test_agent_reviews_card(tmp_path, monkeypatch):
     agents.take_slot(cfg, day, tmp_path / "agent_usage.json", "scalp",
                      dt.datetime(2026, 12, 22, 8, 46, tzinfo=scanner.CT), None)
     h = dashboard.agent_reviews_html(cfg, day, dt.datetime(2026, 12, 22, 9, 5, tzinfo=scanner.CT))
-    assert "<b>1</b> of 18 reviews used" in h
+    assert "<b>1</b> of 21 reviews used" in h
     assert "SPXS scalp 8/10" in h and "81k sh" in h and "✗" in h
     assert "TECS</b> scalp · scanner 7/10, below the 8/10 review bar" in h
 
