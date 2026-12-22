@@ -134,8 +134,9 @@ class Commands:
                 if last is None:
                     continue
                 pnl = (last - p["entry"]) * p["shares"]
-                lines.append(f"{p['ticker']} {last:.2f}: P&L {sc.money_str(pnl)} · stop {p['stop']:.2f} "
-                             f"({last - p['stop']:+.2f}) · target {p['target']:.2f} ({p['target'] - last:+.2f})")
+                stop = f"stop {p['stop']:.2f} ({last - p['stop']:+.2f})" if p["stop"] else "no stop set"
+                tgt = f"target {p['target']:.2f} ({p['target'] - last:+.2f})" if p["target"] else "no target set"
+                lines.append(f"{p['ticker']} {last:.2f}: P&L {sc.money_str(pnl)} · {stop} · {tgt}")
         w = sc.windows(now, cfg)
         if w and cfg.get("agents", {}).get("enabled"):
             win = (w["first_entry"], w["last_entry"])
