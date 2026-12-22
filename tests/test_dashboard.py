@@ -135,3 +135,12 @@ def test_agent_reviews_card(tmp_path, monkeypatch):
     assert "<b>1</b> of 18 reviews used" in h
     assert "SPXS scalp 8/10" in h and "81k sh" in h and "✗" in h
     assert "TECS</b> scalp · scanner 7/10, below the 8/10 review bar" in h
+
+
+def test_scorecard_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(dashboard, "LOGS", tmp_path)
+    (tmp_path / "scorecard.json").write_text(json.dumps({"a": {
+        "id": "a", "ticker": "SQQQ", "lane": "scalp", "verdict": "NO", "score": 8, "time": "2026-12-22T09:35:00-06:00",
+        "entry": 1, "stop": 0.9, "target": 1.2, "outcome": "stop", "exit": 0.9, "r": -1.0}}))
+    h = dashboard.scorecard_html()
+    assert "NO calls, if taken (avg R)" in h and "-1.00R" in h and "<b>SQQQ</b> scalp" in h

@@ -41,6 +41,7 @@ import indicators as ind
 import monitor
 import positions as pos
 import rules
+import scorecard
 
 HERE = Path(__file__).parent
 CT = data.CT
@@ -335,6 +336,10 @@ class Scanner:
 
     def review_job(self, now, push=True):
         _, recap = self.recap_job(now, push=False)
+        try:
+            recap += "\n\nAGENT SCORECARD\n" + scorecard.text(scorecard.summary(scorecard.update(self.cfg)))
+        except Exception:
+            log.exception("scorecard failed")
         title, body = agents.performance_review(self.cfg, recap, now)
         log.info("REVIEW %s\n%s", title, body)
         if push:

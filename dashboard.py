@@ -278,6 +278,40 @@ def agent_reviews_html(cfg, today, now=None):
     return f"<section class=card>{head}<div class=alerts style='margin-top:10px'>{body}</div>{held_html}</section>"
 
 
+def scorecard_html():
+    """Agent scorecard card from logs/scorecard.json (updated after the evening check)."""
+    import scorecard
+    e = html.escape
+    try:
+        res = json.loads((LOGS / "scorecard.json").read_text())
+    except (OSError, ValueError):
+        return "<div class='card empty'>No scorecard yet. It updates after the 3:10 evening check.</div>"
+    s = scorecard.summary(res)
+
+    def block(label, x, good_if_positive):
+        avg = x["avg_r"]
+        cls = "" if avg is None else ("up" if (avg > 0) == good_if_positive else "down")
+        avg_txt = "—" if avg is None else f"{avg:+.2f}R"
+        open_txt = f" · {x['open']} open" if x["open"] else ""
+        return (f"<div class=tile><div class=tile-label>{label}</div><div class='tile-value {cls}'>{avg_txt}</div>"
+                f"<div class=tile-sub>{x['n']} done · target {x['target']} · stop {x['stop']} · time {x['time']}"
+                f"{open_txt}</div></div>")
+
+    def r_cell(r):
+        if r["r"] is None:
+            return "<td></td>"
+        return f"<td class={'up' if r['r'] > 0 else 'down' if r['r'] < 0 else ''}>{r['r']:+.2f}R</td>"
+    rows = "".join(
+        f"<tr><td>{e(r['time'][5:10])} {e(r['time'][11:16])}</td><td><b>{e(r['ticker'])}</b> {e(r['lane'])}</td>"
+        f"<td>{e(r['verdict'])} {r.get('score', '')}</td><td>{e(r['outcome'])}</td>{r_cell(r)}</tr>"
+        for r in sorted(res.values(), key=lambda r: r["time"], reverse=True)[:12])
+    return (f"<section class=card><div class=score-grid>{block('GO calls (avg R)', s['GO'], True)}"
+            f"{block('NO calls, if taken (avg R)', s['NO'], False)}</div>"
+            "<p class=sub>Good agents: GOs above 0R, NOs below 0R. Replayed with the agents' own entry, stop and target.</p>"
+            f"<div class=table-wrap><table class=ledger><thead><tr><th>When</th><th>Setup</th><th>Call</th><th>Result</th>"
+            f"<th>R</th></tr></thead><tbody>{rows}</tbody></table></div></section>")
+
+
 def rules_html(path=None):
     """RULES.md as one tap-to-open card per section."""
     e = html.escape
@@ -596,6 +630,8 @@ class App:
   {pos_html}
   <h2>Agent reviews</h2>
   {agent_reviews_html(self.cfg, today)}
+  <h2>Agent scorecard</h2>
+  {scorecard_html()}
   <h2>Today's alerts</h2>
   <div class=alerts>{alerts_html}</div>
   <h2>Ledger <span class=sub>LEDGER.md · private, this Mac only</span></h2>
@@ -719,6 +755,7 @@ background:linear-gradient(90deg,var(--down-bg),var(--card2) 40%,var(--card2) 60
 .a-kind{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;padding:2px 7px;border-radius:6px;background:var(--card2);color:var(--muted)}
 .k-go{border-left-color:var(--up)} .k-go .a-kind{color:var(--up)} .k-no{border-left-color:var(--down)} .k-no .a-kind{color:var(--down)}
 .review{padding:0 12px 12px} .review p{margin:6px 0}
+.score-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .budget{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)} .budget b{color:var(--text)}
 .k-setup{border-left-color:var(--scalp)} .k-setup .a-kind{color:var(--scalp)}
 .k-move{border-left-color:var(--up)} .k-move .a-kind{color:var(--up)} .k-move.down{border-left-color:var(--down)} .k-move.down .a-kind{color:var(--down)}
