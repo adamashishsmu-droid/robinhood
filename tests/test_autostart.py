@@ -20,18 +20,20 @@ class FakeClock:
 def stubbed(clock, tmp):
     s = scanner.Scanner(CFG, done_path=tmp / "done.txt")
     ran = []
-    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job", "recap_job"):
+    for job in ("scan", "morning_job", "pullback_job", "monitor_job", "evening_job", "recap_job", "brief_job", "review_job"):
         setattr(s, job, lambda now, *a, _j=job, **k: ran.append((_j, now)))
     return s, ran
 
 
 def test_until_evening_stops_after_evening_check(monkeypatch, tmp_path):
     monkeypatch.setattr(scanner.alerts, "push", lambda *a, **k: None)
+    monkeypatch.setattr(scanner.agents, "enabled", lambda cfg: True)
     clock = FakeClock(dt.datetime(2026, 12, 22, 8, 25, tzinfo=CT))
     s, ran = stubbed(clock, tmp_path)
     assert s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep) == "done"
     names = [j for j, _ in ran]
-    assert "morning_job" in names and names[-1] == "evening_job"
+    assert "morning_job" in names and names[-2:] == ["evening_job", "review_job"]
+    assert names.index("brief_job") < names.index("morning_job")          # 8:35 brief before 8:40 list
     assert "scan" in names and "monitor_job" in names
     recaps = [t for j, t in ran if j == "recap_job"]
     assert len(recaps) == 1 and recaps[0].strftime("%H:%M") == "14:30"

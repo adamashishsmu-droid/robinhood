@@ -32,6 +32,7 @@ import time
 import tomllib
 from pathlib import Path
 
+import agents
 import alerts
 import alpaca
 import daily_jobs
@@ -225,11 +226,49 @@ class Scanner:
                     title = f"{r.ticker} scalp {r.score}/10 - buy {r.ticket['shares']} @ {r.ticket['entry']:.2f}"
                 log.info("TICKET\n%s\n%s", title, body)
                 if push:
-                    alerts.push(cfg, title, body)
                     self.last_alert[r.ticker] = (now, r.score)
+                    if heads_up and self._send_to_agents(r, "scalp", now, flat_by):
+                        continue
+                    alerts.push(cfg, title, body)
                     if cfg["claude"]["enabled"]:
                         threading.Thread(target=self._claude_review, args=(title, body), daemon=True).start()
         return results
+
+    def _send_to_agents(self, r, lane, now, flat_by=None):
+        """Hand a flagged setup to the Claude agent team (background thread). False = not sent,
+        so the caller pushes the plain heads-up instead."""
+        if not agents.enabled(self.cfg) or not agents.take_slot(self.cfg, now.date()):
+            return False
+        fails = [n for n, ok, _ in r.musts + r.grades if not ok]
+        note = (f"~{r.score}/10 at {r.price:.2f}" + (f"; weak: {', '.join(fails)}" if fails else "")
+                + "; Yahoo volume/VWAP are unreliable, so recheck them")
+
+        def work():
+            try:
+                v = agents.review(self.cfg, r.ticker, lane, note, now)
+                title, body = agents.format_verdict(v, self.cfg, flat_by)
+                log.info("AGENTS %s\n%s", title, body)
+                alerts.push(self.cfg, title, body, priority="high" if v["verdict"] == "GO" else "default",
+                            tags="white_check_mark" if v["verdict"] == "GO" else "no_entry_sign")
+            except Exception as e:
+                log.exception("agent review failed")
+                title, body = rules.format_heads_up(r, lane)
+                alerts.push(self.cfg, title, body + f"\n(Agent review failed: {str(e)[:80]})")
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def brief_job(self, now, push=True):
+        title, body = agents.market_brief(self.cfg, now)
+        log.info("BRIEF %s\n%s", title, body)
+        if push:
+            alerts.push(self.cfg, title, body, priority="default", tags="newspaper")
+
+    def review_job(self, now, push=True):
+        _, recap = self.recap_job(now, push=False)
+        title, body = agents.performance_review(self.cfg, recap, now)
+        log.info("REVIEW %s\n%s", title, body)
+        if push:
+            alerts.push(self.cfg, title, body, priority="low", tags="bar_chart")
 
     def _should_alert(self, r, now):
         prev = self.last_alert.get(r.ticker)
@@ -299,6 +338,8 @@ class Scanner:
             if w:
                 at = lambda hhmm: dt.datetime.combine(now.date(), hm(hhmm), tzinfo=CT)
                 if now < w["close"]:
+                    if agents.enabled(cfg) and self._once_today(now, "brief", at(cfg["agents"].get("brief_at", "08:35"))):
+                        self._safe(self.brief_job, now)
                     if self._once_today(now, "morning", at(cfg["swing"]["morning_list"])):
                         self._safe(self.morning_job, now)
                     passed = [t for t in cfg["pullback"]["scan_times"] if at(t) <= now]
@@ -325,6 +366,8 @@ class Scanner:
                 ev = w["close"] + dt.timedelta(minutes=cfg["swing"]["evening_check_minutes_after_close"])
                 if self._once_today(now, "evening", ev) and now < ev + dt.timedelta(hours=3):
                     self._safe(self.evening_job, now)
+                    if agents.enabled(cfg):
+                        self._safe(self.review_job, now)
                 if until_evening and ((now.date(), "evening") in self.done or now >= ev + dt.timedelta(hours=3)):
                     log.info("evening check done: scanner stopping until the next trading day")
                     return "done"
@@ -369,10 +412,12 @@ class Scanner:
             log.info("PULLBACK TICKET\n%s\n%s", title, body)
             key = (now.date(), "pb ticket " + r.ticker)
             if push and key not in self.done:
+                self.done.add(key)
                 if self.cfg["alerts"].get("mode", "heads_up") == "heads_up":
+                    if self._send_to_agents(r, "pullback", now):
+                        continue
                     title, body = rules.format_heads_up(r, "pullback")
                 alerts.push(self.cfg, title, body)
-                self.done.add(key)
         if watch:
             log.info("PULLBACK WATCH\n%s", "\n".join(watch))
         if not tickets:

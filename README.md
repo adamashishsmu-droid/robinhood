@@ -166,6 +166,27 @@ position, Update scanner, Watch the log. The terminal inside the editor (Ctrl+`)
 Updating from now on: `bash update.sh` (or the **Update scanner** task). It downloads, runs the
 tests, and restarts the scanner and dashboard on the new version.
 
+## Claude agent team (GO / NO verdicts)
+
+When the scanner flags a setup, a team of Claude agents reviews it on **Robinhood data** and the
+push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). Runs on this Mac with
+`claude -p` on your Claude plan; see agents.py.
+
+| Agent | Job | When |
+|---|---|---|
+| Scanner (Python) | flags possible setups | every 5 min |
+| Verifier | re-grades on Robinhood data against RULES.md | each alert |
+| News & catalyst | Alpha Vantage news, earnings dates, web search | each alert |
+| Risk manager (Python) | shares, $ risk, caps, same-stock rule | each alert |
+| Orchestrator | GO or NO; code overrules any GO that breaks a hard rule | each alert |
+| Market brief | SPY/QQQ/VIX, today's releases | 8:35 CT |
+| Performance | short review of the day | after the evening check |
+
+Read-only by design: every call uses `--permission-mode dontAsk`, an approved list of read tools,
+and a block list of every order/cancel/alert/watchlist/account tool. Agents cannot trade.
+Up to `daily_cap = 15` reviews a day (config.toml `[agents]`); after that, alerts fall back to the
+plain heads-up push. Try one by hand: `python3 agents.py --review UPS pullback`.
+
 ## Run any job by hand
 
 ```

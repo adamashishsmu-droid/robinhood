@@ -1,0 +1,106 @@
+import datetime as dt
+import json
+
+import agents
+import scanner
+
+CFG = scanner.load_cfg()
+NOW = dt.datetime(2026, 12, 21, 11, 52, tzinfo=scanner.CT)
+EMPTY = {"position": [], "watch": []}
+
+
+def test_every_call_is_read_only(monkeypatch):
+    seen = {}
+
+    class Out:
+        returncode, stderr = 0, ""
+        stdout = json.dumps({"is_error": False, "result": '{"ok": true}'})
+    monkeypatch.setattr(agents.subprocess, "run", lambda cmd, **k: seen.setdefault("cmd", cmd) and Out())
+    agents.run_claude("hi", agents.MARKET_READ + [agents.RH + "place_equity_order"])
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+    allowed = cmd[cmd.index("--allowedTools") + 1].split(",")
+    blocked = cmd[cmd.index("--disallowedTools") + 1].split(",")
+    assert agents.RH + "place_equity_order" not in allowed            # stripped even if listed
+    assert agents.RH + "place_equity_order" in blocked
+    assert not any(w in t for t in allowed for w in ("place_", "cancel_", "exercise", "create_", "delete_",
+                                                       "update_", "add_to", "remove_", "get_accounts"))
+    for lst in (agents.MARKET_READ, agents.NEWS_READ):
+        assert not set(lst) & set(agents.BLOCKED)
+
+
+def test_risk_manager_math():
+    # UPS from today: entry 111.47, stop 106.33 -> risk/share 5.14, 300 // 5.14 = 58 shares
+    t, probs = agents.risk_ticket(CFG, "pullback", 111.47, 106.33, 121.30, EMPTY, "UPS")
+    assert t["shares"] == 58 and t["risk"] == 298.12 and t["reward"] == 570.14 and probs == []
+    # scalp target is always entry +1.2%, size by $50 risk and $4,000 cash
+    t, _ = agents.risk_ticket(CFG, "scalp", 53.77, 53.40, None, EMPTY, "TQQQ")
+    assert t["target"] == 54.42 and t["shares"] == 74 and t["risk"] == 27.38   # 4000 // 53.77 = 74
+    held = {"position": [{"ticker": "MUU", "lane": "earnings", "shares": 60, "entry": 16.52,
+                          "stop": 12.56, "target": 21.48, "opened": "2026-12-17"}], "watch": []}
+    _, probs = agents.risk_ticket(CFG, "pullback", 16.0, 15.0, 18.0, held, "MUU")
+    assert any("already held" in p for p in probs)
+
+
+def fake_runner(verdict="GO", musts=True, score=8):
+    def run(prompt, tools, model, timeout, builtin=""):
+        if "Re-grade" in prompt:
+            return {"price": 111.43, "score": score, "musts_pass": musts, "entry": 111.47, "stop": 106.33,
+                    "target": 121.30, "checks": [{"name": "Pullback depth", "kind": "GRADE", "value": "51%", "pass": False}],
+                    "summary": "ok"}
+        if "News and catalyst" in prompt:
+            assert "WebSearch" in tools and builtin == "WebSearch"
+            return {"catalyst": None, "earnings_date": "2027-01-26", "sentiment": "neutral", "red_flags": []}
+        assert tools == []                                               # orchestrator gets no tools
+        return {"verdict": verdict, "score": score, "reason": "Passes all musts on Robinhood data."}
+    return run
+
+
+def test_go_verdict_and_push(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    v = agents.review(CFG, "UPS", "pullback", "~8/10", NOW, runner=fake_runner(), book=EMPTY)
+    assert v["verdict"] == "GO"
+    title, body = agents.format_verdict(v, CFG)
+    assert title == "GO: UPS pullback 8/10, buy 58 @ 111.47"
+    assert "OCO: target 121.30 / stop 106.33 (plain stop, not stop-limit)" in body
+    assert "Risk $298.12" in body and "Earnings: 2027-01-26" in body
+    assert (tmp_path / "verdicts.jsonl").exists()
+
+
+def test_code_overrules_a_bad_go(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO", score=7), book=EMPTY)
+    assert v["verdict"] == "NO" and "overruled" in v["reason"]
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO", musts=False), book=EMPTY)
+    assert v["verdict"] == "NO"
+    late = NOW.replace(hour=13, minute=30)                                # scalp after 1:00 needs 9
+    v = agents.review(CFG, "X", "scalp", "", late, runner=fake_runner("GO", score=8), book=EMPTY)
+    assert v["verdict"] == "NO"
+
+
+def test_daily_cap(tmp_path):
+    p = tmp_path / "u.json"
+    cfg = {"agents": {"daily_cap": 2}}
+    day = dt.date(2026, 12, 21)
+    assert agents.take_slot(cfg, day, p) and agents.take_slot(cfg, day, p)
+    assert not agents.take_slot(cfg, day, p)
+    assert agents.take_slot(cfg, day + dt.timedelta(days=1), p)           # new day resets
+
+
+def test_parse_json_from_chatty_reply():
+    assert agents.parse_json('Here you go:\n{"verdict": "NO", "score": 6}') == {"verdict": "NO", "score": 6}
+
+
+def test_verifier_retries_once_without_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    calls = {"v": 0}
+    good = fake_runner()
+
+    def run(prompt, tools, model, timeout, builtin=""):
+        if "Re-grade" in prompt:
+            calls["v"] += 1
+            if calls["v"] == 1:
+                return {"score": 0, "musts_pass": False, "checks": []}
+        return good(prompt, tools, model, timeout, builtin)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY)
+    assert calls["v"] == 2 and v["verdict"] == "GO"

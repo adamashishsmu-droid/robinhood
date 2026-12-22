@@ -124,6 +124,16 @@ enabled = true
 atr_steps = [1, 2, 3]
 fade_fraction = 0.5      # after a 1+ ATR rally, warn once if it gives back half
 
+[agents]
+# Claude agent team (runs `claude -p` on this Mac, read-only tools only; see agents.py).
+# Each flagged setup is re-graded on Robinhood data and pushed as GO or NO.
+enabled = true
+daily_cap = 15                   # reviews per day; after that, plain heads-up pushes
+model = "sonnet"                 # verifier + orchestrator
+news_model = "haiku"             # news/catalyst + evening review
+timeout_seconds = 240
+brief_at = "08:35"
+
 [claude]
 # Optional: when a ticket fires, ask Claude Code (on your subscription, no API bill)
 # to check news/catalysts and reply TAKE or SKIP, and to look for catalysts on the
