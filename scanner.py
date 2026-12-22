@@ -43,6 +43,7 @@ import monitor
 import positions as pos
 import rules
 import scorecard
+import term
 
 HERE = Path(__file__).parent
 CT = data.CT
@@ -675,7 +676,11 @@ def acquire_lock(path=None):
 
 def status(s, now):
     """One-screen health check: is it set up, running, scheduled, and getting data?"""
+    import builtins
     import platform
+
+    def print(*a, **k):      # colors the OK / !! / -- marker in a terminal; text unchanged
+        builtins.print(*((term.status_line(str(a[0])),) + a[1:] if a else a), **k)
     cfg = s.cfg
     ok = lambda b: "OK " if b else "!! "
     print(f"Scanner status at {now:%a %b %d %I:%M %p} CT\n")
@@ -832,7 +837,8 @@ def main():
     (HERE / "logs").mkdir(exist_ok=True)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
-        handlers=[logging.StreamHandler(), logging.FileHandler(HERE / "logs" / "scanner.log")],
+        handlers=[term.console_handler("%(asctime)s %(message)s", "%H:%M:%S"),
+                  logging.FileHandler(HERE / "logs" / "scanner.log")],
     )
     cfg = load_cfg()
     if "CHANGE-ME" in cfg["alerts"]["ntfy_topic"]:
