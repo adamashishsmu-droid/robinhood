@@ -146,6 +146,7 @@ def handoff(tmp_path, monkeypatch, verdict="NO", cap=15):
         return dict(ticker=ticker, lane=lane, verdict=verdict, score=8, reason="r", ticket=None,
                     problems=[], verifier={"checks": []}, news={}, time=now.isoformat())
     monkeypatch.setattr(scanner.agents, "review", fake_review)
+    monkeypatch.setattr(scanner.pos, "held_tickers", lambda d: set())   # don't depend on the real book
     return s, pushes, recorded, reviews
 
 
@@ -314,3 +315,12 @@ def test_release_rule_matches_desk_rule():
         assert "next hour" not in p
         assert "within the next 15 minutes" in p and "07:30" in p and "Minor reports" in p
     assert "2026-12-24" not in agents.release_rule(cfg, now)
+
+
+def test_held_ticker_gets_no_review(tmp_path, monkeypatch):
+    s, pushes, recorded, reviews = handoff(tmp_path, monkeypatch)
+    monkeypatch.setattr(scanner.pos, "held_tickers", lambda d: {"SOXL"})
+    assert s._send_to_agents(res("SOXL", 9), "scalp", NOW.replace(hour=9))
+    assert reviews == [] and pushes == []
+    assert "already hold SOXL" in recorded[-1][1]
+    assert agents.used_today(NOW.date(), tmp_path / "usage.json") == 0

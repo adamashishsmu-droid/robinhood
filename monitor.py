@@ -121,7 +121,8 @@ def evening_alerts(data, daily, cfg, today: dt.date, holidays=()):
         close = float(d["close"].iloc[-1])
         pnl = (close - p["entry"]) * p["shares"]
         lines.append(f"{p['ticker']} ({p['lane']}) {p['shares']} @ {p['entry']:.2f}: close {close:.2f}, "
-                     f"P&L ${pnl:+,.2f}, stop {p['stop']:.2f} / target {p['target']:.2f}")
+                     f"P&L ${pnl:+,.2f}, " + (f"stop {p['stop']:.2f}" if p['stop'] > 0 else "no stop set")
+                     + f" / target {p['target']:.2f}")
         if p["lane"] == "pullback" and len(d) >= 50:
             sma50 = float(d["close"].rolling(50).mean().iloc[-1])
             if close < sma50:
@@ -136,9 +137,11 @@ def evening_alerts(data, daily, cfg, today: dt.date, holidays=()):
                 out.append((f"{p['ticker']}: time stop {stop_day}",
                             f"{p['ticker']} hits its {limit}-trading-day time stop on {stop_day}. "
                             f"Sell at the open unless it's at a new high. P&L ${pnl:+,.2f}."))
-        if p["lane"] == "scalp":
-            out.append((f"{p['ticker']}: scalp still open after the close?",
-                        "Scalps should be flat by 2:25. If you sold it, run --close."))
+        if p["lane"] == "scalp" and p.get("opened") == today.isoformat():
+            # one note on the day it was bought; keeping a scalp overnight is the trader's call
+            out.append((f"{p['ticker']}: scalp kept past the close",
+                        f"{p['ticker']} is still logged as open. Keeping it on purpose: nothing to do, it "
+                        "stays on the evening list with its levels. Sold it: run Sold so the P&L is logged."))
     if lines:
         out.append(("Evening positions", "\n".join(lines) +
                     f"\nOpen swing risk (lanes 2+4): ${pos.swing_risk(data):,.2f} of "

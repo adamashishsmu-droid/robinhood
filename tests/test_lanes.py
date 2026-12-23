@@ -241,3 +241,15 @@ def test_downloads_without_threads(monkeypatch):
     monkeypatch.setattr(data.yf, "download", lambda *a, **k: seen.update(k) or pd.DataFrame())
     data.get_bars(["X"])
     assert seen["threads"] is False          # threaded downloads leaked open files (Dec 22)
+
+
+def test_evening_scalp_kept_overnight_noted_once():
+    book = {"position": [dict(ticker="SOXL", lane="scalp", shares=75, entry=38.135, stop=0.0,
+                              target=38.6, opened=TODAY.isoformat())], "watch": []}
+    d = {"SOXL": daily([37.65] * 61)}
+    first = dict(monitor.evening_alerts(book, d, CFG, TODAY, HOL))
+    assert "SOXL: scalp kept past the close" in first
+    assert "no stop set" in first["Evening positions"]
+    book["position"][0]["opened"] = (TODAY - dt.timedelta(days=1)).isoformat()
+    later = dict(monitor.evening_alerts(book, d, CFG, TODAY, HOL))
+    assert not any("kept past" in t for t in later) and "SOXL (scalp)" in later["Evening positions"]

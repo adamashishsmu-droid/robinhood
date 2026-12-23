@@ -275,6 +275,13 @@ class Scanner:
         False = agents are off, so the caller pushes the plain heads-up instead."""
         if not agents.enabled(self.cfg):
             return False
+        try:
+            held = pos.held_tickers(pos.load())
+        except Exception:
+            held = set()
+        if r.ticker in held:     # one lane per stock: a review could only say NO, so save the slot
+            agents.log_event(r.ticker, lane, f"you already hold {r.ticker}; no review (one lane per stock)", now)
+            return True
         a = self.cfg.get("agents", {})
         key = (r.ticker, lane)
         w = windows(now, self.cfg)
