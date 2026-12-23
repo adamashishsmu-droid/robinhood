@@ -205,9 +205,9 @@ Add `--push` to `--pullback`, `--morning` or `--evening` to also send the result
 Every number is in `config.toml`, with the same values as LEDGER.md.
 
 **Lane 1, scalp**
-- MUSTs: price above VWAP and no more than 5% above it; 9 EMA above 20 EMA, with price above both; ADX(14) at least 20; spread no more than 0.05% or 1¢; last 5-min bar at least 100k shares or $3M.
-- GRADEs: RSI 50–72; relative volume at least 1.2×; MACD histogram positive and not shrinking for 3 bars; a higher low, with the target no more than 3 ATR away. Being against the market costs 1 point.
-- Needs 8/10, or 9/10 after 1:00.
+- MUSTs: price above VWAP and no more than 5% above it; 9 EMA above 20 EMA, with price above both; ADX(14) at least 20; spread no more than 0.05% or 1¢ (2¢ under $50); trade with the market (bull ETFs only when SPY and QQQ are risk-on, inverse ETFs only when they aren't).
+- GRADEs: RSI 50–72; relative volume at least 1.2×; MACD histogram positive and not shrinking for 3 bars; a higher low, with the target no more than 3 ATR away.
+- Needs 7/10, or 8/10 after 1:00. NVDL, TSLL, TSLQ, MSTU and ERY need 9/10 all day.
 - Ticket: entry = ask + 5¢, target +1.2%. The stop is the lower of the 30-minute low and 1 ATR below entry. Risk is at most $50 and the position at most $4,000.
 - VWAP is taken from 1-minute bars. If price is within 0.2% of VWAP, the ticket tells you to confirm on Fidelity.
 
