@@ -3,11 +3,15 @@
 Runs the LEDGER.md checks for all four lanes and pushes to your phone through ntfy.
 **It never places orders.** You trade on Fidelity.
 
-**How you use it (heads-up mode, the default):** a push like "Check with Claude: TQQQ scalp ~8/10"
-means *possible* setup, not a buy. Open the Claude chat and send "check TQQQ scalp". Claude
-re-checks it on Robinhood's data and gives the go or no-go with the exact ticket. The first pass
-is deliberately a little loose (alerts at 7/10, or 8/10 after 1:00; price up to 1% under Yahoo's
-VWAP; volume and spread unchecked) because Yahoo's intraday volume is wrong for many ETFs.
+**How you use it:** when the scanner flags a setup, the Claude agent team re-checks it on Robinhood's
+data and pushes **GO** with the exact Fidelity ticket, or a silent **NO** with the reason (see
+"Claude agent team" below). With the agents turned off, or if a review fails, you get a heads-up like
+"Check with Claude: TQQQ scalp ~8/10" instead. That means a *possible* setup, not a buy: open the
+Claude chat and send "check TQQQ scalp".
+
+The scanner's first pass is deliberately a little loose (scores one point under the real scalp bar;
+price up to 1% under Yahoo's VWAP; volume and spread unchecked) because Yahoo's intraday volume is
+wrong for many ETFs. Setups under the real bar are listed on the dashboard without a review.
 Position monitor and evening alerts are price-based and can be acted on directly.
 
 | Lane | What the scanner does | When (CT) |
@@ -26,8 +30,8 @@ Cost: $0. Data comes from Yahoo Finance, phone alerts from the free ntfy app, an
 
 ```
 curl -L -o ~/Downloads/scanner.zip https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner
-unzip -oq ~/Downloads/scanner.zip -d ~/Desktop && mv ~/Desktop/robinhood-scalp-scanner ~/Desktop/scalp-scanner
-cd ~/Desktop/scalp-scanner && pip3 install -r requirements.txt
+unzip -oq ~/Downloads/scanner.zip -d ~ && mv ~/robinhood-scalp-scanner ~/scalp-scanner
+cd ~/scalp-scanner && pip3 install -r requirements.txt
 ```
 
 Your private settings live in `local.toml` and your trades in `positions.toml`. Updates never
@@ -40,28 +44,31 @@ printf '[alerts]\nntfy_topic = "YOUR-TOPIC"\n' > local.toml
 ## Updating to a new version
 
 ```
-cd ~/Desktop && curl -L -o ~/Downloads/scanner.zip https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner && unzip -oq ~/Downloads/scanner.zip -d ~/Desktop && cp -R ~/Desktop/robinhood-scalp-scanner/. ~/Desktop/scalp-scanner/ && rm -rf ~/Desktop/robinhood-scalp-scanner && cd ~/Desktop/scalp-scanner
+bash ~/scalp-scanner/update.sh
 ```
+
+It gets the latest version (`git pull` if the folder is a git checkout, a download if not), runs the
+tests, and restarts the scanner and dashboard if they're set up to auto-start.
 
 ## Daily use
 
 ```
-cd ~/Desktop/scalp-scanner && python3 scanner.py
+cd ~/scalp-scanner && python3 scanner.py
 ```
 
-Start it before 8:40 CT and leave the Terminal window open until about 3:15. Keep the Mac awake
+With auto-start on (below) you can skip this. Otherwise start it before 8:35 CT and leave the Terminal window open until about 3:15. Keep the Mac awake
 while it's plugged in. Stop it with Ctrl+C.
 
 ### Auto-start (no Terminal needed)
 
 ```
-cd ~/Desktop/scalp-scanner && bash install_autostart.sh
+cd ~/scalp-scanner && bash install_autostart.sh
 ```
 
 After that the scanner starts by itself at 8:25 CT Monday to Friday, keeps the Mac awake while it
-runs, and stops after the 3:10 evening check. On market holidays it exits right away. It moves the
-folder to `~/scalp-scanner` (macOS won't let background jobs read the Desktop) and leaves a
-shortcut on the Desktop, so the update command still works.
+runs, and stops after the 3:10 evening check. On market holidays it exits right away. If the
+scanner folder is somewhere else, such as the Desktop, the installer moves it to `~/scalp-scanner`
+(macOS won't let background jobs read the Desktop) and leaves a shortcut in the old spot.
 
 - Start it now on a weekday: `launchctl kickstart gui/$(id -u)/com.tradingdesk.scanner`
 - Watch it: `tail -f ~/scalp-scanner/logs/scanner.log`
@@ -74,20 +81,35 @@ logged in, with the lid open.
 
 ## Telling it about your trades
 
-The monitor only knows what you add. **Run --add after every fill and --close after every exit.**
+The monitor only knows what you add. **Run --add after every fill and --close after every exit**
+(or use the dashboard or the phone commands below).
 
 ```
 python3 scanner.py --add TICKER LANE SHARES ENTRY STOP TARGET [OPENED-DATE]
 python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 2026-12-17
-python3 scanner.py --close MUU
+python3 scanner.py --close MUU 21.48        # exit price, so the journal records P&L
+python3 scanner.py --move-stop MUU 16.52    # after you replace the OCO on Fidelity
 python3 scanner.py --watch MU above 806 "MUU recovery level"
 python3 scanner.py --unwatch MU
 python3 scanner.py --positions            # live P&L
 ```
 
 LANE is one of: scalp, catalyst, earnings, pullback, hold. For a holding with no stop or target,
-use 0 for both. When you move a stop to breakeven, --close the position and --add it again with
-the new stop; the +1R alert prints the exact commands.
+use 0 for both. When you move a stop to breakeven, run --move-stop; the +1R alert prints the
+exact command.
+
+### Phone commands (iPhone Shortcuts)
+
+Shortcuts can send these to a private ntfy topic (`topic` under `[commands]` in local.toml).
+Replies arrive as normal alerts. They only read data or log what you already did on Fidelity.
+
+| Command | What it does |
+|---|---|
+| `status` | Scanner health and agent reviews left |
+| `scan` | A fresh scalp scan |
+| `check TICKER [lane]` | Full agent review, up to 10 a day, separate from the scanner's reviews |
+| `bought TICKER PRICE [SHARES]` | Logs a fill, with stop, target and shares from today's GO ticket |
+| `sold TICKER PRICE` | Logs the exit with P&L |
 
 ### Skipping a stock you passed on
 
@@ -99,7 +121,8 @@ python3 scanner.py --unskip UPS      # bring it back early
 
 ### After Claude checks the morning lists
 
-When you send the 8:40 lists to Claude, it replies with a line like this. Paste it into Terminal:
+The agents review up to 3 morning ideas on their own and mark those checked. When you send the rest
+of the 8:40 lists to Claude, it replies with a line like this. Paste it into Terminal:
 
 ```
 python3 scanner.py --checked DIS CSCO FTNT PANW IBM MCD ANET V
@@ -163,8 +186,7 @@ it: **Terminal → Run Task… → Dashboard in VS Code**, or Cmd+Shift+P → "S
 `http://localhost:8765`. Run Task also has: Status check, Mark checked, Skip, Add/Close a
 position, Update scanner, Watch the log. The terminal inside the editor (Ctrl+`) takes every command here.
 
-Updating from now on: `bash update.sh` (or the **Update scanner** task). It downloads, runs the
-tests, and restarts the scanner and dashboard on the new version.
+To update, run `bash update.sh` or the **Update scanner** task.
 
 ## Claude agent team (GO / NO verdicts)
 
@@ -179,13 +201,15 @@ push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). R
 | News & catalyst | Alpha Vantage news, earnings dates, web search | each alert |
 | Risk manager (Python) | shares, $ risk, caps, same-stock rule | each alert |
 | Orchestrator | GO or NO; code overrules any GO that breaks a hard rule | each alert |
+| Morning ideas | reviews up to 3 catalyst ideas | 8:40 CT |
 | Market brief | SPY/QQQ/VIX, today's releases | 8:35 CT |
 | Performance | short review of the day | after the evening check |
 
 Read-only by design: every call uses `--permission-mode dontAsk`, an approved list of read tools,
 and a block list of every order/cancel/alert/watchlist/account tool. Agents cannot trade.
-Up to `daily_cap = 15` reviews a day (config.toml `[agents]`); after that, alerts fall back to the
-plain heads-up push. Try one by hand: `python3 agents.py --review UPS pullback`.
+Up to `daily_cap = 21` reviews a day (config.toml `[agents]`): 15 for scalps, unlocked gradually
+through the scalp window, 3 for morning ideas and 3 kept for swings. When they run out you get one
+notice, and later setups only show on the dashboard. Stocks you already hold aren't reviewed. Try one by hand: `python3 agents.py --review UPS pullback`.
 
 ## Run any job by hand
 
@@ -240,4 +264,8 @@ list. This uses your Claude plan's normal usage.
 
 ## Backtest
 
-`python3 backtest.py` replays lane 4 (pullback) on 2 years of daily bars with the scanner's own checks and exit rules, saves `logs/backtest.json` and shows it on the dashboard. `--no-breakeven` tests the rules without the +1R stop move. Catalyst and scalp lanes are not backtested (they need news, or 5-minute history Yahoo does not keep).
+`python3 backtest.py` replays lane 4 (pullback) on 2 years of daily bars with the scanner's own checks and exit rules, saves `logs/backtest.json` and shows it on the dashboard. `--no-breakeven` tests the rules without the +1R stop move. It doesn't cover the other lanes: catalyst and earnings swings need news.
+
+The current scalp rules come from a separate 58-day test on 5-minute bars (Dec 22, 2026), which this
+script doesn't reproduce. The edge it found was thin, about +0.04R per trade after 1¢ of slippage, and
+2¢ of slippage wiped it out.
