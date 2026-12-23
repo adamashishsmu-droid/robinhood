@@ -110,6 +110,8 @@ Replies arrive as normal alerts. They only read data or log what you already did
 | `check TICKER [lane]` | Full agent review, up to 10 a day, separate from the scanner's reviews |
 | `bought TICKER PRICE [SHARES]` | Logs a fill, with stop, target and shares from today's GO ticket |
 | `sold TICKER PRICE` | Logs the exit with P&L |
+| `skip TICKER [DAYS]` | No new-setup alerts for it: rest of today for scalp ETFs, 7 days for other stocks, or DAYS. Takes up to 5 tickers |
+| `unskip TICKER` | Brings it back early |
 
 ### Skipping a stock you passed on
 
@@ -118,6 +120,8 @@ python3 scanner.py --skip UPS        # no UPS alerts for 7 days
 python3 scanner.py --skip UPS 14     # or pick the number of days
 python3 scanner.py --unskip UPS      # bring it back early
 ```
+
+This covers scalps as well as swings. Alerts on a position you already hold keep coming.
 
 ### After Claude checks the morning lists
 

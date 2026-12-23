@@ -261,7 +261,12 @@ class Scanner:
                             priority="high", tags="stop_sign")
             log.info("scalps paused: daily loss limit (%s)", money_str(lost))
             return results
+        skips = pos.skipped(pos.load(), now.date())
         for r in results:
+            if r.ticker in skips:             # you passed on it (--skip, dashboard or phone)
+                if r.ticket:
+                    log.info("skipped by you: %s %s/10, no alert", r.ticker, r.score)
+                continue
             if r.ticket and r.score >= max(need, rules.needed_score(now, cfg, heads_up, r.ticker)) \
                     and self._should_alert(r, now):
                 if heads_up:
@@ -504,7 +509,7 @@ class Scanner:
                                 alerts.push(self.cfg, title, body, priority=priority, tags="robot"))
         handle = lambda text: threading.Thread(target=cmd.handle, args=(text,), daemon=True).start()
         threading.Thread(target=commands.listen, args=(self.cfg, handle), daemon=True).start()
-        log.info("phone commands: listening (status, scan, check TICKER)")
+        log.info("phone commands: listening (status, scan, check, bought, sold, skip, unskip)")
 
     def run_forever(self, until_evening=False, now_fn=None, sleep=time.sleep):
         """Main loop. With until_evening=True (what the auto-start uses) it exits on a

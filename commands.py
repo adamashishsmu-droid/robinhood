@@ -6,6 +6,8 @@ Commands (case doesn't matter):
     check TICKER [LANE] full agent review (GO/NO + ticket); 5 a day, separate from the scanner's budget
     bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from today's GO ticket
     sold TICKER PRICE              log the exit: P&L and R go to the journal and ledger
+    skip TICKER [TICKER...] [DAYS] no new-setup alerts: scalp ETFs for today, others 7 days, or DAYS
+    unskip TICKER [TICKER...]      bring it back early
 
 Replies go to the normal alerts topic, so they show up in the ntfy app like any alert.
 Nothing here can place, change or cancel an order: bought/sold only record what you
@@ -59,6 +61,16 @@ def parse(text):
         if sh is not None and not (sh.isdigit() and 0 < int(sh) <= 100000):
             return None, "bad share count"
         return cmd, (t, float(px.lstrip("$"))) + ((int(sh),) if sh else ())
+    if cmd in ("skip", "unskip") and len(words) >= 2:
+        names, days = words[1:], None
+        if cmd == "skip" and names[-1].isdigit():
+            days = int(names.pop())
+            if not 1 <= days <= 90:
+                return None, "bad number of days"
+        names = tuple(dict.fromkeys(n.upper().strip("$,") for n in names))
+        if not 1 <= len(names) <= 5 or not all(TICKER.match(n) for n in names):
+            return None, "bad ticker"
+        return cmd, (names, days) if cmd == "skip" else (names,)
     return None, "unknown command"
 
 
@@ -112,6 +124,7 @@ class Commands:
     def do_help(self):
         self.push("Desk commands", "status · scan · check TICKER [lane]\n"
                   "bought TICKER PRICE [SHARES] · sold TICKER PRICE\n"
+                  "skip TICKER [DAYS] · unskip TICKER\n"
                   "check uses a full agent review (about a minute), "
                   f"{self.s.cfg.get('commands', {}).get('checks_per_day', 5)} a day.")
 
@@ -270,6 +283,30 @@ class Commands:
             lines.append(f"Scalps today: {sc.money_str(pos.realized_today('scalp', self.now_fn().date(), **kw))}")
         self.push(f"Logged: sold {p['shares']} {ticker} @ {price:.2f}", "\n".join(lines))
 
+    def do_skip(self, names, days=None):
+        """Passed on it: no new-setup alerts. Alerts on a position you hold keep coming."""
+        import positions as pos
+        if TEST in names:
+            return self.push("Test OK: skip TEST", "The shortcut works. Nothing was saved.")
+        cfg, today, kw = self.s.cfg, self.now_fn().date(), self.pos_kw()
+        scalps = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
+        lines = []
+        for t in names:
+            until = pos.add_skip(t, days if days is not None else 0 if t in scalps else 7, today, **kw)
+            lines.append(f"{t}: no new-setup alerts " + ("for the rest of today." if until == today
+                                                         else f"through {until:%a %b %d}."))
+        held = pos.held_tickers(pos.load(**kw)) & set(names)
+        if held:
+            lines.append(f"You hold {', '.join(sorted(held))}: its position alerts keep coming.")
+        self.push(f"Skipping {', '.join(names)}", "\n".join(lines) + f"\nUndo: unskip {' '.join(names)}")
+
+    def do_unskip(self, names):
+        import positions as pos
+        if TEST in names:
+            return self.push("Test OK: unskip TEST", "The shortcut works. Nothing was saved.")
+        for t in names:
+            pos.remove_skip(t, **self.pos_kw())
+        self.push(f"Back on: {', '.join(names)}", "New setups will alert again.")
 
     def pos_kw(self):
         return {"path": self.positions_path} if self.positions_path else {}

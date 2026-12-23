@@ -200,7 +200,7 @@ def remove_watch(ticker, path=PATH):
 
 
 def add_skip(ticker, days=7, today=None, path=PATH):
-    """Hide a ticker from the swing scans for `days` calendar days (you passed on it)."""
+    """Hide a ticker from the swing scans and scalp alerts for `days` calendar days (you passed on it)."""
     today = today or dt.date.today()
     data = load(path)
     data["skip"] = [k for k in data["skip"] if k["ticker"] != ticker.upper()]

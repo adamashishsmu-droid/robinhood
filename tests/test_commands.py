@@ -183,3 +183,51 @@ def test_scan_after_window_is_info_only():
         else:
             assert "scalp window closed" in title and "info only" in title
             assert "✓" not in body and "○ SQQQ 8/10" in body and "agents on the next scan" not in body
+
+
+def test_skip_and_unskip_from_phone(tmp_path):
+    import positions as pos
+    assert commands.parse("skip tqqq") == ("skip", (("TQQQ",), None))
+    assert commands.parse("Skip TQQQ, $soxl 3") == ("skip", (("TQQQ", "SOXL"), 3))
+    assert commands.parse("unskip TQQQ") == ("unskip", (("TQQQ",),))
+    for bad in ("skip", "skip 5", "skip TQQQ 0", "skip TQQQ 999", "skip TOOLONG", "unskip TQQQ 3", "skip A B C D E F"):
+        assert commands.parse(bad)[0] is None, bad
+    pushes, day = [], NOW.date()
+    c = commands.Commands(FakeScanner(), lambda: NOW, lambda t, b, priority="default": pushes.append((t, b)))
+    c.positions_path = tmp_path / "positions.toml"
+    c.handle("skip TEST")
+    assert pushes[-1][0] == "Test OK: skip TEST" and not c.positions_path.exists()
+    c.last = 0
+    c.handle("skip TQQQ UPS")                                          # scalp: today; swing: 7 days
+    assert pushes[-1][0] == "Skipping TQQQ, UPS" and "TQQQ: no new-setup alerts for the rest of today." in pushes[-1][1]
+    book = pos.load(c.positions_path)
+    assert pos.skipped(book, day) == {"TQQQ", "UPS"}
+    assert pos.skipped(book, day + dt.timedelta(days=1)) == {"UPS"}
+    c.last = 0
+    c.handle("unskip UPS")
+    assert pos.skipped(pos.load(c.positions_path), day) == {"TQQQ"}
+
+
+def test_skipped_scalp_gets_no_alert(tmp_path, monkeypatch):
+    """Skips used to apply to swings only: a skipped scalp still alerted."""
+    import rules
+    s = scanner.Scanner(CFG, done_path=tmp_path / "done.txt")
+    s.log_path = tmp_path / "scan.csv"
+    now = NOW.replace(hour=10)
+    monkeypatch.setattr(scanner.data, "get_bars", lambda tk, **k: {t: None for t in tk})
+    monkeypatch.setattr(scanner.data, "vix_change", lambda: (16.0, 0.0))
+    monkeypatch.setattr(scanner.data, "get_quote", lambda t: (1, 1, 1))
+    monkeypatch.setattr(scanner, "one_minute_vwaps", lambda t: {})
+    monkeypatch.setattr(scanner.alpaca, "enabled", lambda c: False)
+    monkeypatch.setattr(scanner.rules, "market_state", lambda *a: ("risk_on", {}))
+    monkeypatch.setattr(scanner.rules, "chart_checks", lambda t, side, *a, **k:
+                        rules.Result(ticker=t, side=side, price=40.0, score=10, ticket={"entry": 40.0}))
+    monkeypatch.setattr(scanner.rules, "apply_quote_and_ticket", lambda *a, **k: None)
+    monkeypatch.setattr(scanner.rules, "format_heads_up", lambda r, lane: (r.ticker, ""))
+    monkeypatch.setattr(scanner.pos, "realized_today", lambda *a, **k: 0)
+    monkeypatch.setattr(scanner.pos, "load", lambda *a: {"position": [], "watch": [],
+                        "skip": [{"ticker": "TQQQ", "until": now.date().isoformat()}], "checked": []})
+    sent = []
+    monkeypatch.setattr(s, "_send_to_agents", lambda r, *a: sent.append(r.ticker) or True)
+    s.scan(now, push=True)
+    assert "SOXL" in sent and "TQQQ" not in sent
