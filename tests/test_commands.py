@@ -3,6 +3,8 @@ import io
 import json
 import threading
 
+import pandas as pd
+
 import commands
 import scanner
 
@@ -52,7 +54,7 @@ def test_check_uses_phone_allowance(tmp_path, monkeypatch):
     monkeypatch.setattr(commands, "USAGE", tmp_path / "u.json")
     import agents
     seen = {}
-    monkeypatch.setattr(agents, "review", lambda cfg, t, lane, note, now: seen.update(t=t, lane=lane) or
+    monkeypatch.setattr(agents, "review", lambda cfg, t, lane, note, now, **k: seen.update(t=t, lane=lane) or
                         {"ticker": t, "lane": lane, "verdict": "NO", "score": 7, "reason": "r", "ticket": None,
                          "problems": [], "verifier": {}, "news": {}})
     pushes = []
@@ -214,7 +216,8 @@ def test_skipped_scalp_gets_no_alert(tmp_path, monkeypatch):
     s = scanner.Scanner(CFG, done_path=tmp_path / "done.txt")
     s.log_path = tmp_path / "scan.csv"
     now = NOW.replace(hour=10)
-    monkeypatch.setattr(scanner.data, "get_bars", lambda tk, **k: {t: None for t in tk})
+    monkeypatch.setattr(scanner.data, "get_bars", lambda tk, **k: {t: pd.DataFrame(
+        {"close": [40.0]}, index=[pd.Timestamp(now) - pd.Timedelta(minutes=5)]) for t in tk})
     monkeypatch.setattr(scanner.data, "vix_change", lambda: (16.0, 0.0))
     monkeypatch.setattr(scanner.data, "get_quote", lambda t: (1, 1, 1))
     monkeypatch.setattr(scanner, "one_minute_vwaps", lambda t: {})

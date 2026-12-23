@@ -2,7 +2,7 @@
 
 MUST checks: any fail = no ticket.
 GRADE checks: start at 10, each fail costs 1 point. Trading against the market is a MUST fail.
-Need >= 8/10 (>= 9/10 after 1:00 CT).
+Score needed: see needed_score (7/10, 8/10 after 1:00 CT, 9/10 for the strict tickers).
 """
 import math
 from dataclasses import dataclass, field
@@ -114,18 +114,47 @@ def chart_checks(ticker, side, bars, now, cfg, vwap_1m=None, bar_vol=None, data_
     return r
 
 
+def spread_check(bid, ask, price, cfg):
+    s = cfg["scalp"]
+    spread = ask - bid
+    spread_pct = spread / ask * 100
+    cents = s.get("max_spread_cents_under_50", 1) if price < 50 else 1
+    ok = spread_pct <= s["max_spread_pct"] or spread <= cents / 100 + 0.0001
+    return ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"
+
+
+def with_market(side, mkt):
+    """Bull ETFs only when risk-on, inverse ETFs only when not risk-on."""
+    return mkt == "risk_on" if side == "bull" else mkt in ("risk_off", "mixed")
+
+
+def grade(ticker, side, bars, now, cfg, bid, ask, mkt, risk_scale=1.0):
+    """The strict grade: every check, the score and the levels, even when a MUST fails.
+
+    The live reviews and scalp_backtest.py both call this, so they can't drift apart.
+    A failed MUST still means no trade: check musts_pass before using the ticket."""
+    r = chart_checks(ticker, side, bars, now, cfg)
+    if any(n == "data" for n, _, _ in r.musts):
+        return r
+    musts, r.musts = r.musts, []
+    # price the ticket with a clean spread and no market rule, so neither hides the levels
+    apply_quote_and_ticket(r, ask - 0.01, ask, "unknown", now, cfg, risk_scale)
+    if (side == "bull" and mkt == "risk_off") or (side == "inverse" and mkt == "risk_on"):
+        r.score -= 1
+    r.musts = musts + [("Spread", *spread_check(bid, ask, r.price, cfg)),
+                       ("Market", with_market(side, mkt), f"{side} ETF, market {mkt}")]
+    return r
+
+
 def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, loose=False):
     """Spread MUST, stop/target grade, market penalty, score and the ticket."""
     s = cfg["scalp"]
     if bid and ask and ask > bid:
-        spread = ask - bid
-        spread_pct = spread / ask * 100
-        cents = s.get("max_spread_cents_under_50", 1) if r.price < 50 else 1
-        ok = spread_pct <= s["max_spread_pct"] or spread <= cents / 100 + 0.0001
+        ok, detail = spread_check(bid, ask, r.price, cfg)
         if loose:
-            r.warnings.append(f"Spread {spread*100:.0f}c ({spread_pct:.3f}%) per Yahoo")
+            r.warnings.append(f"Spread {detail} per Yahoo")
         else:
-            r.musts.append(("Spread", ok, f"{spread*100:.0f}c ({spread_pct:.3f}%)"))
+            r.musts.append(("Spread", ok, detail))
         if abs(ask / r.price - 1) * 100 > s.get("stale_ask_pct", 0.5):
             r.warnings.append(f"Yahoo ask {ask:.2f} is stale (last trade {r.price:.2f}): entry priced off the last trade")
             ask = r.price
@@ -135,8 +164,7 @@ def apply_quote_and_ticket(r: Result, bid, ask, mkt, now, cfg, risk_scale=1.0, l
                           f"(must be <= {s['max_spread_pct']}%, or 1c; 2c under $50) before buying.")
     # trade with the market: bull ETFs only when risk-on, inverse ETFs only when not risk-on
     if mkt != "unknown":
-        with_mkt = mkt == "risk_on" if r.side == "bull" else mkt in ("risk_off", "mixed")
-        r.musts.append(("Market", with_mkt, f"{r.side} ETF, market {mkt}"))
+        r.musts.append(("Market", with_market(r.side, mkt), f"{r.side} ETF, market {mkt}"))
     if not r.musts_pass:
         return r
 

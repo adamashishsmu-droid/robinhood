@@ -11,7 +11,7 @@ CT = scanner.CT
 
 def bars(rows, start, freq):
     idx = pd.date_range(start, periods=len(rows), freq=freq, tz=CT)
-    return pd.DataFrame([{"high": h, "low": l, "close": c} for h, l, c in rows], index=idx)
+    return pd.DataFrame([{"open": c, "high": h, "low": l, "close": c} for h, l, c in rows], index=idx)
 
 
 def test_replay_target_stop_and_same_bar_counts_as_stop():
@@ -28,10 +28,14 @@ def test_scalp_exits_at_flat_time():
     rows = [(100.4, 99.8, 100.1)] * 12
     b = bars(rows, "2026-12-22 13:55", "5min")
     v = {"time": "2026-12-22T13:50:00-06:00", "ticker": "X", "lane": "scalp", "verdict": "NO", "score": 8,
-         "ticket": None, "verifier": {"entry": 100.0, "stop": 99.5, "target": 101.0}}
+         "ticket": None, "verifier": {"entry": 100.1, "stop": 99.6, "target": 101.0}}
     r = scorecard.evaluate(v, CFG, fetch=lambda t, i, p: b)
-    assert r["outcome"] == "time" and r["target"] == 101.2              # scalp target is always +1.2%
-    assert r["exit"] == 100.1 and r["r"] == 0.2                        # (100.1 - 100) / 0.5
+    assert r["outcome"] == "time" and r["target"] == 101.3              # scalp target is always +1.2%
+    assert r["r"] == 0.0 and r["method"] == scorecard.METHOD            # in and out at 100.1
+    v["verifier"].update(entry=99.7, stop=99.0)                         # price never came back to 99.7
+    r = scorecard.evaluate(v, CFG, fetch=lambda t, i, p: b)
+    assert r["outcome"] == "no fill" and r["r"] is None
+    assert scorecard.summary({"a": r})["NO"]["n"] == 0
 
 
 def test_swing_time_stop_and_open():

@@ -44,6 +44,7 @@ import positions as pos
 import research_store
 import rules
 import scorecard
+import signals
 import term
 import commands
 
@@ -210,7 +211,21 @@ class Scanner:
                             "use the chat scan meanwhile.", tags="warning")
                 self.data_warned.add(now.date())
             return []
-        syms = list(side_of) + cfg["market"]["index_etfs"]
+        w_now = windows(now, cfg)
+        if w_now and w_now["first_entry"] <= now < w_now["close"]:          # never grade old bars in market hours
+            old = sorted(t for t, b in bars.items() if data.stale(b, now))
+            if old:
+                log.warning("old bars, left out: %s", ", ".join(old))
+                bars = {t: b for t, b in bars.items() if t not in old}
+            gone = [t for t in cfg["market"]["index_etfs"] if t not in bars]
+            if gone:
+                log.error("no fresh bars for %s: no scalp scan this time", ", ".join(gone))
+                if push and self._once_today(now, "stale data", now):
+                    alerts.push(cfg, "Scanner: price data is old",
+                                f"No fresh 5-minute bars for {', '.join(gone)}. Scalp scans are paused until Yahoo "
+                                "catches up. It keeps retrying every 5 minutes.", tags="warning")
+                return []
+        syms = [t for t in list(side_of) + cfg["market"]["index_etfs"] if t in bars]
         w0 = windows(now, cfg)
         av = alpaca.vwap_and_volume(cfg, syms, w0["open"], now) if (alpaca.enabled(cfg) and w0) else {}
         if av:
@@ -242,6 +257,7 @@ class Scanner:
             if r.musts_pass:  # only spend a quote request on chart passes
                 bid, ask, _ = data.get_quote(t)
                 rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale, loose=heads_up)
+            r.market = mkt
             results.append(r)
             self._log_row(now, r)
         stages.mark("checks+quotes")
@@ -303,6 +319,10 @@ class Scanner:
         """Hand a flagged setup to the Claude agent team (background thread).
         True = handled here (reviewed, skipped as a repeat, or held back after the daily limit).
         False = agents are off, so the caller pushes the plain heads-up instead."""
+        k = r.ticket or {}
+        sid = signals.record(self.cfg, r.ticker, lane, now, agents.LOGS / "signals.jsonl", score=r.score, price=r.price,
+                             market=getattr(r, "market", None), entry=k.get("entry"), stop=k.get("stop"),
+                             target=k.get("target"), failed=[n for n, ok, _ in r.musts + r.grades if not ok])
         if not agents.enabled(self.cfg):
             return False
         try:
@@ -352,7 +372,8 @@ class Scanner:
 
         def work():
             try:
-                v = agents.review(self.cfg, r.ticker, lane, note, now, scanner_score=r.score)
+                v = agents.review(self.cfg, r.ticker, lane, note, now, scanner_score=r.score,
+                                  signal_id=sid, source="scanner")
                 with self._agent_lock:
                     self.agent_last[key] = (now, r.score, v["verdict"])
                 title, body = agents.format_verdict(v, self.cfg, flat_by)
@@ -417,7 +438,7 @@ class Scanner:
             if not agents.take_slot(self.cfg, now.date(), kind="idea", now=now)[0]:
                 break
             try:
-                v = agents.review(self.cfg, t, "catalyst", f"morning idea: {why}", now)
+                v = agents.review(self.cfg, t, "catalyst", f"morning idea: {why}", now, source="morning idea")
             except Exception as e:
                 log.exception("idea review failed")
                 lines.append(f"{t}: review failed ({str(e)[:60]})")
@@ -779,6 +800,8 @@ def status(s, now):
               f"{', '.join(clock(hm(t)) for t in cfg['pullback']['scan_times'])}, scalps "
               f"{clock(w['first_entry'])}-{clock(w['last_entry'])}, flat by {clock(w['flat'])}, "
               f"evening check {clock(ev)}")
+    gap = agents.calendar_gap(cfg, now.date())
+    print("!! " + gap if gap else "OK Release calendar has entries for the next week")
     done = sorted(j for d, j in s.done if d == now.date())
     print("-- Already sent today: " + (", ".join(done) or "nothing yet"))
     book = pos.load()

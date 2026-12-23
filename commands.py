@@ -3,7 +3,7 @@
 Commands (case doesn't matter):
     status              scanner health, market, MUU levels, agent reviews left
     scan                a fresh scalp scan, top setups with what failed
-    check TICKER [LANE] full agent review (GO/NO + ticket); 5 a day, separate from the scanner's budget
+    check TICKER [LANE] full agent review (GO/NO + ticket), separate from the scanner's budget
     bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from today's GO ticket
     sold TICKER PRICE              log the exit: P&L and R go to the journal and ledger
     skip TICKER [TICKER...] [DAYS] no new-setup alerts: scalp ETFs for today, others 7 days, or DAYS
@@ -210,7 +210,7 @@ class Commands:
                              f'Send "check {ticker} {lane}" to Claude in VS Code instead.')
         self.push(f"Checking {ticker} {lane}…", f"Full agent review, about a minute. Phone check {used} of {limit} today.",
                   priority="low")
-        v = agents.review(cfg, ticker, lane, "requested from the phone", now)
+        v = agents.review(cfg, ticker, lane, "requested from the phone", now, source="phone")
         w = sc.windows(now, cfg)
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
         self.push(title, body, priority="high" if v["verdict"] == "GO" else "default")
@@ -218,6 +218,7 @@ class Commands:
     def do_bought(self, ticker, price, shares=None):
         import positions as pos
         import scanner as sc
+        import signals
         cfg, now = self.s.cfg, self.now_fn()
         if ticker == TEST:
             if not shares:
@@ -252,6 +253,11 @@ class Commands:
                              f"On the desk: {p['shares']} @ {p['entry']:g}, stop {p['stop']:g}, target {p['target']:g}. "
                              "Fix it on the dashboard (Sold it, then add it again), or send Sold first.")
         pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), **self.pos_kw())
+        new = next(p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker)
+        if new.get("signal") == "own":
+            notes.append(f"No {lane} GO in the last {signals.LINK_MINUTES} minutes, so it's logged as your own idea.")
+        elif new.get("plan_ask"):
+            notes.append(f"Linked to its GO. Fill vs the ask then: {(price - new['plan_ask']) * 100:+.0f}c.")
         risk = (price - stop) * shares if 0 < stop < price else None
         cap = cfg["scalp"]["max_risk"] if lane == "scalp" else cfg["pullback"]["max_risk"]
         if risk is not None and risk > cap + 0.005:
@@ -275,9 +281,9 @@ class Commands:
         p = held[0]
         pos.close(ticker, price, **kw)
         pnl = (price - p["entry"]) * p["shares"]
-        risk = p.get("orig_stop", p["stop"])
-        r = (price - p["entry"]) / (p["entry"] - risk) if 0 < risk < p["entry"] else None
-        lines = [f"P&L {sc.money_str(pnl)}" + (f" ({r:+.2f}R)" if r is not None else "")
+        r, basis = pos.r_multiple(p, price)
+        lines = [f"P&L {sc.money_str(pnl)}"
+                 + (f" ({r:+.2f}R{' vs the planned stop' if basis == 'plan' else ''})" if r is not None else "")
                  + f" = ({price:.2f} - {p['entry']:.2f}) x {p['shares']}"]
         if p["lane"] == "scalp":
             lines.append(f"Scalps today: {sc.money_str(pos.realized_today('scalp', self.now_fn().date(), **kw))}")

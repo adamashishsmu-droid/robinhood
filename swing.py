@@ -128,7 +128,7 @@ def pullback_checks(ticker, d: pd.DataFrame, cfg, earnings_date=None, market_ok=
     if sector_ok is not None:
         r.grades.append(("Sector", sector_ok, "sector ETF above its 20 SMA"))
     r.score = 10 - sum(1 for _, ok, _ in r.grades if not ok)
-    r.stats.update(swing_high=swing_high, pull_low=pull_low, adv_low=adv_low)
+    r.stats.update(swing_high=swing_high, pull_low=pull_low, adv_low=adv_low, entry=entry, stop=stop)
 
     shares = int(min(p["max_risk"] // risk_ps, p["max_position"] // entry)) if risk_ps > 0 else 0
     if risk_ps > 0 and p["max_position"] // entry < p["max_risk"] // risk_ps:

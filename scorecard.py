@@ -1,10 +1,11 @@
 """Scorecard for the agents' calls: what happened after each GO and NO?
 
 Each verdict is replayed with the agents' own entry / stop / target:
-  scalps  on 5-minute bars until the flat time (2:25 CT), then out at the close of that bar
+  scalps  the same way as scalp_backtest.py: the next 5-minute bar must reach the ticket price or
+          it counts as "no fill", then stop, target or out at the flat time (2:25 CT)
   swings  on daily bars until the time stop (15 trading days pullback, 7 catalyst)
-A bar that touches both the stop and the target counts as the stop (conservative). Fills are
-assumed at the entry price. Swing results stay "open" until they finish, and are re-checked
+A bar that touches both the stop and the target counts as the stop (conservative). Swing fills
+are assumed at the entry price. Swing results stay "open" until they finish, and are re-checked
 each evening.
 
   python3 scorecard.py      update and print the scorecard
@@ -15,6 +16,7 @@ import logging
 from pathlib import Path
 
 HERE = Path(__file__).parent
+METHOD = 2         # bump when the replay changes, so saved results are worked out again
 LOGS = HERE / "logs"
 log = logging.getLogger("scanner")
 
@@ -57,6 +59,7 @@ def replay(entry, stop, target, bars, last_bar_time=None, max_bars=None):
 def evaluate(v, cfg, fetch=None, holidays=()):
     """Result dict for one verdict, or None when it has no usable levels."""
     import data
+    import scalp_backtest
     import scanner
     lv = levels(v, cfg)
     if not lv:
@@ -71,14 +74,18 @@ def evaluate(v, cfg, fetch=None, holidays=()):
         bars = fetch(v["ticker"], "5m", "60d")
         if bars is None:
             return None
-        day = bars[(bars.index.date == t.date()) & (bars.index > t)]
+        sent = dt.datetime.fromisoformat(v.get("sent_at") or v["time"])
+        sent = max(t, sent.astimezone(scanner.CT) if sent.tzinfo else t)
+        day = bars[(bars.index.date == t.date()) & (bars.index > sent)]
         w = scanner.windows(t, cfg)
-        flat = w["flat"] - dt.timedelta(minutes=5) if w else None   # the bar that ends at the flat time
-        finished_day = w and dt.datetime.now(scanner.CT) >= w["flat"]
-        res = replay(entry, stop, target, day, last_bar_time=flat)
-        if res[0] == "open" and finished_day and len(day):
-            px = float(day["close"].iloc[-1])
-            res = ("time", px, round((px - entry) / (entry - stop), 2))
+        if not w or dt.datetime.now(scanner.CT) < w["flat"]:
+            res = ("open", None, None)
+        else:
+            last = w["flat"] - dt.timedelta(minutes=5)              # the bar that ends at the flat time
+            day = day[day.index <= last]
+            p = scalp_backtest.play(day, entry, stop, target, (last.hour, last.minute))
+            res = (("no fill", None, None) if p is None else
+                   ("time" if p[1] == "flat" else p[1], None, round(p[0], 2)))
     else:
         bars = fetch(v["ticker"], "1d", "6mo")
         if bars is None:
@@ -89,7 +96,8 @@ def evaluate(v, cfg, fetch=None, holidays=()):
     outcome, px, r = res
     return {"id": vid(v), "ticker": v["ticker"], "lane": v["lane"], "verdict": v["verdict"], "score": v.get("score"),
             "time": v["time"], "entry": entry, "stop": stop, "target": target,
-            "outcome": outcome, "exit": px, "r": r}
+            "outcome": outcome, "exit": px, "r": r, "method": METHOD,
+            "signal_id": v.get("signal_id"), "rule_version": v.get("rule_version")}
 
 
 def update(cfg, fetch=None, path=None, verdicts_path=None):
@@ -109,7 +117,8 @@ def update(cfg, fetch=None, path=None, verdicts_path=None):
         except ValueError:
             continue
         key = vid(v)
-        if key in results and results[key]["outcome"] != "open":
+        if key in results and results[key]["outcome"] != "open" \
+                and results[key].get("method") == METHOD:
             continue
         try:
             r = evaluate(v, cfg, fetch)
@@ -127,10 +136,11 @@ def summary(results):
     """Counts and average R for GOs, and what the NOs would have done."""
     out = {}
     for verdict in ("GO", "NO"):
-        done = [r for r in results.values() if r["verdict"] == verdict and r["outcome"] != "open"]
+        done = [r for r in results.values() if r["verdict"] == verdict and r["outcome"] not in ("open", "no fill")]
         rs = [r["r"] for r in done if r["r"] is not None]
         out[verdict] = {
             "n": len(done), "open": sum(1 for r in results.values() if r["verdict"] == verdict and r["outcome"] == "open"),
+            "no_fill": sum(1 for r in results.values() if r["verdict"] == verdict and r["outcome"] == "no fill"),
             "target": sum(r["outcome"] == "target" for r in done), "stop": sum(r["outcome"] == "stop" for r in done),
             "time": sum(r["outcome"] == "time" for r in done),
             "wins": sum(1 for x in rs if x > 0), "avg_r": round(sum(rs) / len(rs), 2) if rs else None,
@@ -141,7 +151,7 @@ def summary(results):
 def text(s):
     g, n = s["GO"], s["NO"]
     lines = [f"GO calls: {g['n']} finished ({g['open']} open) · target {g['target']} · stop {g['stop']} · "
-             f"time exit {g['time']} · avg {g['avg_r'] if g['avg_r'] is not None else '-'}R · total {g['total_r']:+}R",
+             f"time exit {g['time']} · no fill {g['no_fill']} · avg {g['avg_r'] if g['avg_r'] is not None else '-'}R · total {g['total_r']:+}R",
              f"NO calls, if taken anyway: {n['n']} finished · target {n['target']} · stop {n['stop']} · "
              f"time exit {n['time']} · avg {n['avg_r'] if n['avg_r'] is not None else '-'}R",
              "A good team has GOs with positive average R and NOs with negative average R."]

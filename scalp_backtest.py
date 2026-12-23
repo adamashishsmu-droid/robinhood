@@ -9,8 +9,8 @@ are compared on the same bars. This is the cleaned-up version of the Dec 22, 202
 - One trade per ticker at a time. Costs: cents per share, round trip.
 - Ranges resample whole days, because trades on the same day move together.
 
-What it can't show: real spreads and fills, news, and the stops and scores the agents pick
-(those differ from this code). Early-close days use the normal exit time. The current rules were
+The checks, score and stop come from rules.grade, which the live reviews use too. What it can't
+show: real spreads and fills, and news. Early-close days use the normal exit time. The current rules were
 chosen on Oct 1 to Dec 22, 2026, so only later days are a fair test of them.
 
     python3 scalp_backtest.py                     # all saved bars (archive/bars_5m)
@@ -58,14 +58,14 @@ def market_by_time(bars, cfg):
             else "risk_off" if all(b for _, b in s) else "mixed" for ts, s in states.items()}
 
 
-def play(future, entry, stop, target):
+def play(future, entry, stop, target, exit_at=EXIT):
     """(R, why, exit time) for a ticket, or None if the next bar never reached the entry."""
     if future.empty or future["low"].iloc[0] > entry:
         return None
     fill = min(entry, float(future["open"].iloc[0]))
     out = None
     for j, (ts, bar) in enumerate(future.iterrows()):
-        if (ts.hour, ts.minute) > EXIT:
+        if (ts.hour, ts.minute) > exit_at:
             break
         if bar["low"] <= stop:
             out = (min(stop, float(bar["open"])) if j else stop, "stop", ts)
@@ -85,22 +85,16 @@ def ticker_records(args):
         if not FIRST <= (ts.hour, ts.minute) <= LAST:
             continue
         now = ts + pd.Timedelta(minutes=5)
-        r = rules.chart_checks(ticker, side, b.iloc[i - WINDOW + 1:i + 1], now, cfg)
-        musts = {n: bool(ok) for n, ok, _ in r.musts}
-        if "data" in musts:
-            continue
-        # Every bar needs a ticket for the baseline, so the MUSTs are recorded here and applied
-        # later. "unknown" keeps the market rule from blocking; its 1-point cost is added back.
-        r.musts = []
-        rules.apply_quote_and_ticket(r, r.price - 0.01, r.price, "unknown", now, cfg)
-        if not r.ticket:
-            continue
         mk = market.get(ts, "unknown")
-        against = (side == "bull" and mk == "risk_off") or (side == "inverse" and mk == "risk_on")
+        price = float(b["close"].iloc[i])
+        r = rules.grade(ticker, side, b.iloc[i - WINDOW + 1:i + 1], now, cfg, price - 0.01, price, mk)
+        if not r.ticket:                     # not enough history, or the stop is too wide for the risk cap
+            continue
+        musts = {n: bool(ok) for n, ok, _ in r.musts}
         future = b.iloc[i + 1:i + 100]
         res = play(future[future.index.date == ts.date()], r.ticket["entry"], r.ticket["stop"], r.ticket["target"])
         if res:
-            out.append((ticker, ts, mk, r.score - against, musts["VWAP"], musts["EMA"], musts["ADX"], r.price, *res))
+            out.append((ticker, ts, mk, r.score, musts["VWAP"], musts["EMA"], musts["ADX"], r.price, *res))
     return out
 
 
@@ -126,7 +120,7 @@ def rule_sets(cfg):
     side = sides(cfg)
 
     def aligned(r):
-        return r.market == "risk_on" if side[r.ticker] == "bull" else r.market in ("risk_off", "mixed")
+        return rules.with_market(side[r.ticker], r.market)
 
     def musts(r):
         return r.vwap_ok and r.ema_ok and r.adx_ok and aligned(r)
@@ -176,6 +170,31 @@ def stats(trades, cents, fracs, draws=2000, seed=1):
         boots.append(sum(a for a, _ in s) / sum(b for _, b in s))
     cuts = statistics.quantiles(boots, n=40)
     return dict(out, low=round(cuts[0], 4), high=round(cuts[-1], 4))
+
+
+def edge(records, cfg, cents, since=None, draws=2000, seed=1):
+    """Live rules minus the baseline, resampling the same days for both."""
+    fracs = stop_fractions(records, cfg["scalp"]["target_pct"])
+    if since:
+        records = records[records["time"].dt.date >= since]
+    sets, days = rule_sets(cfg), collections.defaultdict(lambda: [0.0, 0, 0.0, 0])
+    for k, name in ((0, "live rules"), (2, "baseline: any bar, with the market")):
+        for t in pick(records, sets[name]):
+            if t.ticker in fracs:
+                d = days[t.time.date()]
+                d[k] += t.r - cents / 100 / (fracs[t.ticker] * t.price)
+                d[k + 1] += 1
+    rows = list(days.values())
+    gap = lambda s: sum(d[0] for d in s) / sum(d[1] for d in s) - sum(d[2] for d in s) / sum(d[3] for d in s)
+    if not sum(d[1] for d in rows) or not sum(d[3] for d in rows):
+        return dict(days=len(rows), diff=None, low=None, high=None)
+    out = dict(days=len(rows), diff=round(gap(rows), 4), low=None, high=None)
+    if len(rows) >= MIN_DAYS:
+        rnd = random.Random(seed)
+        samples = (rnd.choices(rows, k=len(rows)) for _ in range(draws))
+        cuts = statistics.quantiles([gap(s) for s in samples if sum(d[1] for d in s) and sum(d[3] for d in s)], n=40)
+        out.update(low=round(cuts[0], 4), high=round(cuts[-1], 4))
+    return out
 
 
 def summarize(records, cfg, cents=(0, 1, 2), since=None):

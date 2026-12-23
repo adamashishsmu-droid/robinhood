@@ -202,13 +202,18 @@ push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). R
 | Agent | Job | When |
 |---|---|---|
 | Scanner (Python) | flags possible setups | every 5 min |
-| Verifier | re-grades on Robinhood data against RULES.md | each alert |
+| Grader (Python) | scalps and pullbacks: an agent fetches Robinhood bars and quotes, Python does every check, score and stop | each alert |
+| Verifier | lane 2 only: a model judges the checks, Python adds up the score | morning ideas |
 | News & catalyst | Alpha Vantage news, earnings dates, web search | each alert |
 | Risk manager (Python) | shares, $ risk, caps, same-stock rule | each alert |
 | Orchestrator | GO or NO; code overrules any GO that breaks a hard rule | each alert |
 | Morning ideas | reviews up to 3 catalyst ideas | 8:40 CT |
 | Market brief | SPY/QQQ/VIX, today's releases | 8:35 CT |
 | Performance | short review of the day | after the evening check |
+
+Scalps are graded by the same function the backtest uses (`rules.grade`). If the data is missing or old,
+the answer is NO, never a guess. A GO says **(news not checked)** in its title when both the news feed and
+web search failed. Scalp entries after 2:10 are a NO, even from a phone check.
 
 Read-only by design: every call uses `--permission-mode dontAsk`, an approved list of read tools,
 and a block list of every order/cancel/alert/watchlist/account tool. Agents cannot trade.
@@ -253,6 +258,19 @@ Every number is in `config.toml`, with the same values as LEDGER.md.
 - Ticket: risk up to $300, position at most `max_position`, GTC OCO with a plain stop. One pullback at a time; combined open risk in lanes 2 + 4 at most $600.
 - After entry: move the stop to breakeven at +1R; exit on a daily close below the 50 SMA; time stop after 15 trading days.
 
+## How trades are tracked
+
+Every flagged setup gets an ID and a rule version in `logs/signals.jsonl`. When you log a buy within 30
+minutes of a GO, the trade is linked to it and keeps the planned entry, stop and target, so R is known even
+if you don't place a stop. Without a recent GO it's logged as your own idea. Closed scalps record slippage
+against the ask and whether they were held overnight.
+
+## Checking that it all works
+
+`python3 verify.py` runs the tests, checks RULES.md against the settings, replays data from raw reply to
+push text, compares live and backtest grades on saved bars, and breaks things on purpose to make sure bad
+data is blocked. It sends nothing. `python3 agents.py --grade SOXL scalp` tests the live Robinhood fetch.
+
 ## Limits
 
 - **Yahoo data is unofficial.** It can lag a few seconds or be blocked for a while. If no data
@@ -273,11 +291,14 @@ list. This uses your Claude plan's normal usage.
 
 `python3 scalp_backtest.py` replays lane 1 (scalp) on saved 5-minute bars and compares the live rules
 with a naive baseline, after 0, 1 and 2 cents of costs. `--since 2026-12-23` uses only days the
-rules weren't chosen on. It uses the scanner's own stop and score, which can differ from the agents'.
+rules weren't chosen on. Live reviews use the same checks, score and stop.
 
 The current scalp rules came from the first version of this test (Oct 1 to Dec 22, 2026). They averaged
 +0.058R per trade after 1¢ of costs and +0.020R after 2¢. Both 95% ranges include zero, so the edge
 isn't proven.
+
+**The trial:** the scalp rules are frozen while they're tested on days that didn't pick them. The terms are
+in [TRIAL.md](TRIAL.md). Run `python3 trial.py` to see real fills, slippage and the test so far.
 
 Every run of either backtest is kept in its own file under `archive/runs/` with the commit, settings and
 a fingerprint of the data.

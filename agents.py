@@ -5,7 +5,8 @@ every call uses --permission-mode dontAsk (anything not approved is refused), an
 read-only tools, and a block list of every order/cancel/alert/watchlist tool. They never trade.
 
   Technical scanner (scanner.py, Python)  -> flags a possible setup every 5 min
-  Verifier agent       -> re-grades it on Robinhood data against RULES.md
+  Grader (live_grades.py) -> scalps and pullbacks: an agent fetches Robinhood data, Python grades it
+  Verifier agent       -> lane 2 only: a model re-grades it, Python adds up the score
   News & catalyst agent -> news, SEC/earnings dates, catalyst (lane 2 needs one)
   Risk manager (Python) -> shares, $ risk, caps, same-stock rule (math is never left to a model)
   Orchestrator agent   -> GO 8/10 + ticket, or NO + the reason
@@ -29,6 +30,7 @@ from pathlib import Path
 
 import positions as pos
 import rules
+import signals
 
 HERE = Path(__file__).parent
 LOGS = HERE / "logs"
@@ -85,12 +87,12 @@ def parse_json(text):
     raise ValueError("no JSON in reply")
 
 
-def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=True):
-    """One locked-down headless Claude call. Returns the parsed JSON reply.
-    A reply with no JSON gets one retry that asks for the JSON only."""
+def call_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
+    """One locked-down headless Claude call. Returns (reply text, raw tool replies).
+    Each tool reply is {"name", "ok", "text"}, exactly as the tool sent it."""
     allowed = [t for t in tools if t not in BLOCKED]
     cmd = [claude_path(), "-p", prompt, "--model", model, "--permission-mode", "dontAsk",
-           "--tools", builtin, "--no-session-persistence", "--output-format", "json",
+           "--tools", builtin, "--no-session-persistence", "--output-format", "stream-json", "--verbose",
            "--append-system-prompt", BASE]
     if allowed:
         cmd += ["--allowedTools", ",".join(allowed)]
@@ -99,18 +101,63 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=Tr
                          stdin=subprocess.DEVNULL, cwd=str(HERE))
     if out.returncode != 0:
         raise RuntimeError(f"claude exited {out.returncode}: {out.stderr.strip()[:200]}")
-    env = json.loads(out.stdout)
-    if env.get("is_error"):
-        raise RuntimeError(str(env.get("result"))[:200])
+    final, names, replies = None, {}, []
+    for ln in out.stdout.splitlines():
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        if "result" in e or e.get("type") == "result":
+            final = e
+        content = (e.get("message") or {}).get("content") if e.get("type") in ("assistant", "user") else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                names[b["id"]] = b["name"]
+            elif b.get("type") == "tool_result":
+                c = b.get("content")
+                text = c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                replies.append(dict(name=names.get(b.get("tool_use_id"), "?"), ok=not b.get("is_error"), text=text))
+    if final is None:
+        raise RuntimeError("claude sent no result")
+    if final.get("is_error"):
+        raise RuntimeError(str(final.get("result"))[:200])
+    return final.get("result"), replies
+
+
+FEED_DOWN = re.compile(r'rate.?limit|requests? per (day|minute|second)|"(Information|Note|Error Message)"', re.I)
+
+
+def news_status(replies):
+    """What the news check really reached: "news feed", "web search only" or "none"."""
+    good = {r["name"] for r in replies if r["ok"] and r["text"].strip() and not
+            (r["name"].startswith(AV) and FEED_DOWN.search(r["text"][:600]))}
+    return ("news feed" if AV + "NEWS_SENTIMENT" in good else
+            "web search only" if "WebSearch" in good else "none")
+
+
+def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=True):
+    """One call whose reply is a JSON object. A reply with no JSON gets one retry that asks for the
+    JSON only. News calls also get "news_source", read from the tool replies, not the model."""
+    text, replies = call_claude(prompt, tools, model, timeout, builtin)
+    retried = None                       # what a retry reached, when there was one
     try:
-        return parse_json(env.get("result"))
+        out = parse_json(text)
     except ValueError:
         log.warning("agent reply had no JSON%s: %s", ", retrying" if _retry else "",
-                    str(env.get("result"))[:300].replace("\n", " "))
+                    str(text)[:300].replace("\n", " "))
         if not _retry:
             raise
-        return run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
-                          tools, model, timeout, builtin, _retry=False)
+        out = run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
+                         tools, model, timeout, builtin, _retry=False)
+        retried = out.get("news_source") if isinstance(out, dict) else None
+    if AV + "NEWS_SENTIMENT" in tools and isinstance(out, dict):
+        rank = ("none", "web search only", "news feed").index
+        out["news_source"] = max(retried or "none", news_status(replies), key=rank)     # never the model's claim
+    return out
 
 
 # ---------- daily budget (paced so reviews last the whole day) ----------
@@ -199,7 +246,7 @@ def log_event(ticker, lane, why, now, path=None):
 
 
 # ---------- risk manager (Python, never a model) ----------
-def risk_ticket(cfg, lane, entry, stop, target, book, ticker):
+def risk_ticket(cfg, lane, entry, stop, target, book, ticker, risk_scale=1.0):
     """Shares, dollar risk and the hard limits. Returns (ticket or None, problems list)."""
     problems = []
     lc = {"scalp": cfg["scalp"], "pullback": cfg["pullback"], "catalyst": cfg.get("catalyst")}.get(lane)
@@ -217,7 +264,7 @@ def risk_ticket(cfg, lane, entry, stop, target, book, ticker):
     if ticker in held:
         problems.append(f"{ticker} is already held in the {held[ticker]} lane")
     risk_ps = entry - stop
-    shares = min(math.floor(round(lc["max_risk"] / risk_ps, 6)), math.floor(round(lc["max_position"] / entry, 6)))
+    shares = min(math.floor(round(lc["max_risk"] * risk_scale / risk_ps, 6)), math.floor(round(lc["max_position"] / entry, 6)))
     if shares < 1:
         return None, problems + ["position size rounds to 0 shares"]
     risk = round(shares * risk_ps, 2)
@@ -271,6 +318,16 @@ def release_rule(cfg, now):
             f"sentiment surveys, regional Fed data) and releases already out do not break this rule")
 
 
+def calendar_gap(cfg, today, days=7):
+    """A warning when no release is listed for the next week, since the 15-minute rule then does nothing."""
+    events = (cfg or {}).get("calendar", {}).get("events", [])
+    end = today + dt.timedelta(days=days)
+    if any(today <= dt.date.fromisoformat(e[:10]) <= end for e in events):
+        return ""
+    return (f"Release calendar: nothing listed through {end:%b} {end.day}. If CPI, jobs or a Fed decision is due, "
+            "add it under [calendar] in config.toml, or the no-entry rule can't work.")
+
+
 def news_prompt(ticker, lane, now, cfg=None):
     need = ("Lane 2 REQUIRES a named catalyst within about a week (product, guidance, sector news, "
             "conference). Past news does not count." if lane == "catalyst" else
@@ -292,7 +349,7 @@ an offering, {release_rule(cfg, now)}, or (lane 2) no real catalyst within about
 Softer worries (setup looks marginal, momentum fading, modest volume, small scalp target) are NOT a reason
 for NO: give GO and mention them in the reason so the trader can weigh them.
 
-Verifier (Robinhood data): {json.dumps(verifier)}
+Verifier (Robinhood data; its score and checks are final): {json.dumps(verifier)}
 News & catalyst: {json.dumps(news)}
 Risk manager (exact math, trust these numbers): ticket={json.dumps(ticket)} problems={json.dumps(problems)}
 
@@ -300,32 +357,60 @@ JSON: {{"verdict": "GO"|"NO", "score": int, "rule_broken": "the written rule tha
  "reason": "one or two short sentences a trader can act on"}}"""
 
 
-def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None):
-    """Full team review. Returns a dict with verdict, score, reason, ticket, details."""
+def add_up(verifier):
+    """Score a model-graded lane from its own list of checks: 10 minus one per failed GRADE."""
+    checks = [c for c in verifier.get("checks", []) if isinstance(c, dict)]
+    musts = [c for c in checks if c.get("kind") == "MUST"]
+    grades = [c for c in checks if c.get("kind") == "GRADE"]
+    return dict(verifier, model_score=verifier.get("score"),
+                score=10 - sum(not c.get("pass") for c in grades) if grades else 0,
+                musts_pass=bool(musts) and all(c.get("pass") for c in musts))
+
+
+def model_grade(cfg, ticker, lane, scanner_note, now, runner):
+    a = cfg.get("agents", {})
+    ask = lambda: runner(verifier_prompt(ticker, lane, scanner_note, now), MARKET_READ,
+                         a.get("model", "sonnet"), a.get("timeout_seconds", 240))
+    v = ask()
+    if not v.get("price"):                 # data hiccup: one retry before grading on nothing
+        log.info("verifier got no data for %s, retrying once", ticker)
+        v = ask()
+    return add_up(v)
+
+
+def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None,
+           signal_id=None, source="manual", grader=None):
+    """Full team review. Returns a dict with verdict, score, reason, ticket, details.
+    Scalps and pullbacks are graded in Python on Robinhood data (live_grades.py)."""
     a = cfg.get("agents", {})
     book = book or pos.load()
+    signal_id = signal_id or signals.new_id(ticker, lane, now)
+    if grader is None and lane in ("scalp", "pullback"):
+        import live_grades
+        grader = live_grades.grade
     with cf.ThreadPoolExecutor(2) as ex:
-        fv = ex.submit(runner, verifier_prompt(ticker, lane, scanner_note, now), MARKET_READ,
-                       a.get("model", "sonnet"), a.get("timeout_seconds", 240))
+        fv = (ex.submit(grader, cfg, ticker, lane, now) if grader else
+              ex.submit(model_grade, cfg, ticker, lane, scanner_note, now, runner))
         fn = ex.submit(runner, news_prompt(ticker, lane, now, cfg), NEWS_READ,
                        a.get("news_model", "haiku"), a.get("timeout_seconds", 240), "WebSearch")
         verifier = fv.result()
-        if not verifier.get("price"):          # data hiccup: one retry before grading on nothing
-            log.info("verifier got no data for %s, retrying once", ticker)
-            verifier = runner(verifier_prompt(ticker, lane, scanner_note, now), MARKET_READ,
-                              a.get("model", "sonnet"), a.get("timeout_seconds", 240))
         try:
             news = fn.result()
         except Exception as e:
-            news = {"summary": f"news check failed: {e}", "red_flags": ["news check failed"]}
+            news = {"summary": f"news check failed: {e}", "red_flags": ["news check failed"], "news_source": "none"}
     ticket, problems = risk_ticket(cfg, lane, verifier.get("entry"), verifier.get("stop"),
-                                   verifier.get("target"), book, ticker)
+                                   verifier.get("target"), book, ticker, verifier.get("risk_scale", 1.0))
     min_score = (rules.needed_score(now, cfg, ticker=ticker) if lane == "scalp"
                  else cfg["pullback"]["min_score"])
-    final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg), [],
-                   a.get("model", "sonnet"), a.get("timeout_seconds", 240))
+    score = int(verifier.get("score") or 0)      # always the added-up score, never the orchestrator's
+    if verifier.get("data_problem"):
+        ticket, problems = None, [f"not graded: {verifier['data_problem']}"]
+        final = {"verdict": "NO", "reason": f"No usable data, so there is no grade: {verifier['data_problem']}. "
+                                            "Try the check again in a minute."}
+    else:
+        final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg), [],
+                       a.get("model", "sonnet"), a.get("timeout_seconds", 240))
     verdict = str(final.get("verdict", "NO")).upper()
-    score = int(final.get("score", verifier.get("score", 0)) or 0)
     rules_met = bool(verifier.get("musts_pass")) and score >= min_score and not problems and bool(ticket)
     # code has the last word on hard rules, whatever the model said
     if verdict == "GO" and not rules_met:
@@ -338,7 +423,9 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
                            "the concerns above are notes)").strip()
     out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, verifier=verifier, news=news, time=now.isoformat(),
-               scanner_score=scanner_score)
+               scanner_score=scanner_score, signal_id=signal_id, source=source,
+               rule_version=signals.rule_version(cfg, lane), commit=signals.commit(),
+               sent_at=dt.datetime.now(now.tzinfo).isoformat())
     try:
         LOGS.mkdir(exist_ok=True)
         with open(LOGS / "verdicts.jsonl", "a") as f:
@@ -355,6 +442,8 @@ def format_verdict(v, cfg, flat_by=None):
     fails = [c["name"] for c in v["verifier"].get("checks", []) if not c.get("pass")]
     if v["verdict"] == "GO" and k:
         title = f"GO: {t} {lane} {v['score']}/10, buy {k['shares']} @ {k['entry']:.2f}"
+        if v.get("news", {}).get("news_source") == "none":
+            title += " (news not checked)"
         how = "MARGIN, marketable limit" if lane == "scalp" else "limit, GTC OCO"
         lines = [f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
                  f"OCO: target {k['target']:.2f} / stop {k['stop']:.2f} (plain stop, not stop-limit).",
@@ -370,7 +459,12 @@ def format_verdict(v, cfg, flat_by=None):
     lines.append(v.get("reason", ""))
     if fails:
         lines.append("Failed: " + ", ".join(fails[:6]))
+    lines += [f"Note: {x}" for x in v["verifier"].get("notes", [])[:3]]
     n = v.get("news", {})
+    if n.get("news_source") == "none":
+        lines.append("News not checked: both the news feed and web search failed. Look at the headlines first.")
+    elif n.get("news_source") == "web search only":
+        lines.append("News: web search only (the news feed was down).")
     if n.get("catalyst"):
         lines.append(f"Catalyst: {n['catalyst']}" + (f" ({n['catalyst_date']})" if n.get("catalyst_date") else ""))
     if n.get("earnings_date"):
@@ -395,9 +489,11 @@ JSON: {{"risk": "risk-on"|"mixed"|"risk-off", "spy": str, "qqq": str, "vix": str
                cfg.get("agents", {}).get("timeout_seconds", 240), "WebSearch")
     ideas = [i for i in b.get("ideas", []) if isinstance(i, dict) and re.fullmatch(r"[A-Z.]{1,6}", str(i.get("ticker", "")))][:3]
     title = f"Market brief: {b.get('risk', '?')}"
+    gap = calendar_gap(cfg, now.date())
     body = "\n".join([f"SPY {b.get('spy', '?')}", f"QQQ {b.get('qqq', '?')}", f"VIX {b.get('vix', '?')}"]
                      + (["", "Today:"] + [f"- {e}" for e in b.get("events_today", [])] if b.get("events_today") else [])
                      + ([""] + [f"- {x}" for x in b.get("notes", [])] if b.get("notes") else [])
+                     + (["", gap] if gap else [])
                      + (["", "Ideas (agents review them at 8:40):"] + [f"- {i['ticker']}: {i.get('why', '')}" for i in ideas]
                         if ideas else []))
     return title, body, ideas
@@ -437,6 +533,7 @@ def main():
     import scanner
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--review", nargs=2, metavar=("TICKER", "LANE"))
+    ap.add_argument("--grade", nargs=2, metavar=("TICKER", "LANE"), help="fetch Robinhood data and grade it, no review")
     ap.add_argument("--brief", action="store_true")
     ap.add_argument("--push", action="store_true")
     args = ap.parse_args()
@@ -444,6 +541,9 @@ def main():
     cfg = scanner.load_cfg()
     now = dt.datetime.now(scanner.CT)
     import alerts
+    if args.grade:
+        import live_grades
+        return print(json.dumps(live_grades.grade(cfg, args.grade[0].upper(), args.grade[1].lower(), now), indent=1, default=str))
     if args.review:
         v = review(cfg, args.review[0].upper(), args.review[1].lower(), "manual review", now)
         title, body = format_verdict(v, cfg)

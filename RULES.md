@@ -14,13 +14,14 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - MUST: spread at most 0.05% or 1 cent (2 cents for stocks under $50).
 - MUST: trade with the market: bull ETFs only when SPY and QQQ are risk-on; inverse ETFs only when the market is not risk-on.
 - GRADE: RSI 50-72.
-- GRADE: relative volume at least 1.2x.
+- GRADE: relative volume at least 1.2x (last finished 5-min bar vs the average of the 20 before it).
 - GRADE: MACD histogram positive and not shrinking for 3 bars.
-- GRADE: stop at least 1 ATR under a higher low; target no more than 3 ATR away.
+- GRADE: higher low (last 6 bars vs the 6 before); target no more than 3 ATR away.
+- Stop: the lower of 1 cent under the 30-minute low and 1 ATR below the entry.
 - Trade: risk up to $50, target +1.2%, buy at ask + 5 cents, margin, OCO within 60 seconds.
 - Score: 7/10 to trade; after 1:00 CT 8/10; NVDL, TSLL, TSLQ, MSTU and ERY need 9/10 all day.
 - Buying: only when the spread is 1 cent at that moment; use the limit price, don't chase. No fill in about a minute: let it go.
-- Timing: no entries in the first 15 min; flat by 2:25.
+- Timing: no entries in the first 15 min or after 2:10; flat by 2:25.
 
 ## Lane 2: Catalyst swing (about 1 week)
 - MUST: a named catalyst within about a week, and no earnings before the exit.
@@ -52,7 +53,7 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - GRADE: RSI 40-55 and rising.
 - GRADE: lighter volume on the pullback.
 - GRADE: pullback no more than 50% of the prior advance.
-- GRADE: stop 1-1.5 ATR under the pullback low.
+- GRADE: stop under the pullback low, 1-1.5 ATR below the entry.
 - GRADE: SPY and QQQ above their 20-day SMAs, and VIX below 20.
 - GRADE: sector holding up.
 - Trade: $300 risk, first target at the prior swing high, breakeven stop at +1R.

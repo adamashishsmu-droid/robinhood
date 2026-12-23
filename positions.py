@@ -48,7 +48,8 @@ def _log_trade(path, action, p):
         f = Path(path).parent / "logs" / "trades.jsonl"
         f.parent.mkdir(exist_ok=True)
         with open(f, "a") as fh:
-            fh.write(json.dumps({"date": dt.date.today().isoformat(), "action": action, **p}) + "\n")
+            fh.write(json.dumps({"date": dt.date.today().isoformat(), "time": f"{dt.datetime.now():%H:%M:%S}",
+                                 "action": action, **p}) + "\n")
     except OSError:
         pass
 
@@ -85,6 +86,10 @@ def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
     data["position"].append(dict(
         ticker=ticker, lane=lane, shares=int(shares), entry=float(entry), stop=float(stop),
         target=float(target), opened=opened or dt.date.today().isoformat()))
+    if data["position"][-1]["opened"] == dt.date.today().isoformat():      # link it to the GO that led to it
+        import signals
+        go = signals.recent_go(ticker, lane, dt.datetime.now().astimezone(), Path(path).parent / "logs" / "verdicts.jsonl")
+        data["position"][-1].update(signals.plan_fields(go))
     save(data, path)
     p = data["position"][-1]
     _log_trade(path, "opened", p)
@@ -92,6 +97,14 @@ def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
     _ledger(path, f"Bought {p['shares']} {ticker} @ {p['entry']:.2f} ({lane}), {stops}. "
                   f"Cost ${p['shares'] * p['entry']:,.2f}.")
     return data
+
+
+def r_multiple(p, exit_price):
+    """(R, basis). Uses the stop you set, or the GO ticket's planned stop when none was logged."""
+    for stop, basis in ((p.get("orig_stop") or p["stop"], "stop"), (p.get("plan_stop", 0), "plan")):
+        if 0 < stop < p["entry"]:
+            return round((exit_price - p["entry"]) / (p["entry"] - stop), 2), basis
+    return None, None
 
 
 def close(ticker, exit_price=None, path=PATH):
@@ -108,9 +121,14 @@ def close(ticker, exit_price=None, path=PATH):
             x = float(exit_price)
             rec["exit"] = x
             rec["pnl"] = round((x - p["entry"]) * p["shares"], 2)
-            risk = p.get("orig_stop", p["stop"])
-            rec["r"] = round((x - p["entry"]) / (p["entry"] - risk), 2) if 0 < risk < p["entry"] else None
-            r_txt = f", {rec['r']:+.2f}R" if rec["r"] is not None else ""
+            rec["r"], basis = r_multiple(p, x)
+            if basis:
+                rec["r_basis"] = basis
+            if p.get("plan_ask"):
+                rec["slip_cents"] = round((p["entry"] - p["plan_ask"]) * 100, 1)
+            if p["lane"] == "scalp":
+                rec["overnight"] = p["opened"] != dt.date.today().isoformat()
+            r_txt = f", {rec['r']:+.2f}R" + (" vs the planned stop" if basis == "plan" else "") if rec["r"] is not None else ""
             _ledger(path, f"Sold {p['shares']} {p['ticker']} @ {x:.2f} ({p['lane']}): P&L "
                           f"{'-' if rec['pnl'] < 0 else '+'}${abs(rec['pnl']):,.2f}{r_txt} "
                           f"[({x:.2f} - {p['entry']:.2f}) x {p['shares']}].")
@@ -125,7 +143,8 @@ def move_stop(ticker, new_stop, path=PATH):
     data = load(path)
     for p in data["position"]:
         if p["ticker"] == ticker.upper():
-            p.setdefault("orig_stop", p["stop"])
+            if p["stop"]:                  # a first stop on a trade that had none is the original
+                p.setdefault("orig_stop", p["stop"])
             old, p["stop"] = p["stop"], float(new_stop)
             save(data, path)
             _log_trade(path, "stop", dict(p, old_stop=old))

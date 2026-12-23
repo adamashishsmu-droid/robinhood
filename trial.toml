@@ -1,0 +1,14 @@
+# The scalp trial's frozen terms. TRIAL.md explains them. trial.py and verify.py read this file.
+# Changing a scalp rule moves the rule version, and verify.py fails until you restart the trial here.
+scalp_version = "scalp-0d706951"
+rules_chosen_through = "2026-12-22"   # days up to here picked the rules, so they can't test them
+backtest_from = "2026-12-23"
+fills_from = "2026-12-24"             # first day real fills are linked to their signals
+execution_review = "2027-01-07"
+interim_review = "2027-03-22"         # 60 trading days
+final_review = "2027-06-16"           # 120 trading days
+cost_cents = 1                        # round trip per share; the report uses your real slippage if higher
+stress_cents = 2
+max_loss = 500                        # dollars lost on real scalps that stops the trial (10 full-risk losses)
+max_median_slip_cents = 2             # typical fill this far over the ask stops the trial
+min_fills = 20                        # linked fills needed before slippage is judged

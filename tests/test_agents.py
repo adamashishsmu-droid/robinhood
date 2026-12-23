@@ -42,12 +42,19 @@ def test_risk_manager_math():
     assert any("already held" in p for p in probs)
 
 
+def graded(musts=True, score=8, **extra):
+    """Stands in for live_grades.grade: a finished Python grade."""
+    return lambda cfg, ticker, lane, now: dict(
+        price=111.43, score=score, musts_pass=musts, entry=111.47, stop=106.33, target=121.30, grader="python",
+        checks=[{"name": "Pullback depth", "kind": "GRADE", "value": "51%", "pass": False}], summary="ok", **extra)
+
+
 def fake_runner(verdict="GO", musts=True, score=8):
     def run(prompt, tools, model, timeout, builtin=""):
         if "Re-grade" in prompt:
-            return {"price": 111.43, "score": score, "musts_pass": musts, "entry": 111.47, "stop": 106.33,
-                    "target": 121.30, "checks": [{"name": "Pullback depth", "kind": "GRADE", "value": "51%", "pass": False}],
-                    "summary": "ok"}
+            misses = [{"name": f"g{i}", "kind": "GRADE", "value": "", "pass": i >= 10 - score} for i in range(5)]
+            return {"price": 111.43, "score": 10, "musts_pass": True, "entry": 111.47, "stop": 106.33, "target": 121.30,
+                    "checks": [{"name": "ADX", "kind": "MUST", "value": "25", "pass": musts}] + misses, "summary": "ok"}
         if "News and catalyst" in prompt:
             assert "WebSearch" in tools and builtin == "WebSearch"
             return {"catalyst": None, "earnings_date": "2027-01-26", "sentiment": "neutral", "red_flags": []}
@@ -58,7 +65,7 @@ def fake_runner(verdict="GO", musts=True, score=8):
 
 def test_go_verdict_and_push(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "LOGS", tmp_path)
-    v = agents.review(CFG, "UPS", "pullback", "~8/10", NOW, runner=fake_runner(), book=EMPTY)
+    v = agents.review(CFG, "UPS", "pullback", "~8/10", NOW, runner=fake_runner(), book=EMPTY, grader=graded())
     assert v["verdict"] == "GO"
     title, body = agents.format_verdict(v, CFG)
     assert title == "GO: UPS pullback 8/10, buy 58 @ 111.47"
@@ -69,12 +76,12 @@ def test_go_verdict_and_push(tmp_path, monkeypatch):
 
 def test_code_overrules_a_bad_go(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "LOGS", tmp_path)
-    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO", score=7), book=EMPTY)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO"), book=EMPTY, grader=graded(score=7))
     assert v["verdict"] == "NO" and "overruled" in v["reason"]
-    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO", musts=False), book=EMPTY)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("GO"), book=EMPTY, grader=graded(musts=False))
     assert v["verdict"] == "NO"
     late = NOW.replace(hour=13, minute=30)                                # scalp after 1:00 needs 8
-    v = agents.review(CFG, "X", "scalp", "", late, runner=fake_runner("GO", score=7), book=EMPTY)
+    v = agents.review(CFG, "X", "scalp", "", late, runner=fake_runner("GO"), book=EMPTY, grader=graded(score=7))
     assert v["verdict"] == "NO"
 
 
@@ -120,7 +127,7 @@ def test_verifier_retries_once_without_data(tmp_path, monkeypatch):
             if calls["v"] == 1:
                 return {"score": 0, "musts_pass": False, "checks": []}
         return good(prompt, tools, model, timeout, builtin)
-    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY)
+    v = agents.review(CFG, "UPS", "catalyst", "", NOW, runner=run, book=EMPTY)
     assert calls["v"] == 2 and v["verdict"] == "GO"
 
 
@@ -141,7 +148,7 @@ def handoff(tmp_path, monkeypatch, verdict="NO", cap=15):
     monkeypatch.setattr(scanner.alerts, "push", lambda c, t, b, **k: pushes.append((t, k.get("priority"))))
     monkeypatch.setattr(scanner.agents, "log_event", lambda t, l, why, now, path=None: recorded.append((t, why)))
 
-    def fake_review(c, ticker, lane, note, now, scanner_score=None):
+    def fake_review(c, ticker, lane, note, now, scanner_score=None, **k):
         reviews.append(ticker)
         return dict(ticker=ticker, lane=lane, verdict=verdict, score=8, reason="r", ticket=None,
                     problems=[], verifier={"checks": []}, news={}, time=now.isoformat())
@@ -284,7 +291,7 @@ def test_heartbeat_only_when_configured(monkeypatch):
 
 def test_rules_met_no_becomes_go(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "LOGS", tmp_path)
-    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO"), book=EMPTY, grader=graded())
     assert v["verdict"] == "GO" and "8/10 rule" in v["reason"]
 
 
@@ -297,11 +304,11 @@ def test_named_rule_break_keeps_no(tmp_path, monkeypatch):
         if tools == []:
             out["rule_broken"] = "economic release within the hour"
         return out
-    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY)["verdict"] == "NO"
+    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY, grader=graded())["verdict"] == "NO"
     # lane 2 catalyst stays a judgment call: no automatic GO
     assert agents.review(CFG, "UPS", "catalyst", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)["verdict"] == "NO"
     # a 7 is never turned into a GO
-    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO", score=7), book=EMPTY)["verdict"] == "NO"
+    assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO"), book=EMPTY, grader=graded(score=7))["verdict"] == "NO"
 
 
 def test_no_json_reply_retries_once(monkeypatch):

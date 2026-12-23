@@ -73,6 +73,11 @@ def get_bars(tickers, interval="5m", period="5d"):
     return out
 
 
+def stale(bars, now, max_minutes=15):
+    """True if the newest 5-minute bar started more than max_minutes ago (Yahoo stuck or lagging)."""
+    return bars is None or bars.empty or now - bars.index[-1] > pd.Timedelta(minutes=max_minutes)
+
+
 def get_quote(ticker):
     """Return (bid, ask, last) or (None, None, None) if Yahoo doesn't give them."""
     try:
@@ -99,8 +104,39 @@ def vix_change():
 
 
 def get_daily(tickers, period="1y"):
-    """Daily bars (today's partial bar included during the session)."""
-    return get_bars(tickers, interval="1d", period=period)
+    """Daily bars (today's partial bar included during the session). Yahoo sometimes drops a whole
+    recent day (Dec 22, 2026 for every stock), which would make "yesterday" the wrong day, so a
+    missing day is rebuilt from 5-minute bars."""
+    daily = get_bars(tickers, interval="1d", period=period)
+    today = pd.Timestamp.now(CT).date()
+    recent = [d.date() for d in pd.bdate_range(end=today, periods=5) if d.date() < today]
+    gaps = [t for t, b in daily.items() if any(b.index[0].date() < d and d not in set(b.index.date) for d in recent)]
+    if gaps:                                   # also true after a holiday; then there's nothing to add
+        intraday = get_bars(gaps, interval="5m", period="5d")
+        added = {}
+        for t in gaps:
+            if t in intraday:
+                daily[t], days = fill_days(daily[t], intraday[t], today)
+                for d in days:
+                    added[d] = added.get(d, 0) + 1
+        for d, n in sorted(added.items()):
+            log.warning("Yahoo's daily data is missing %s for %d stock(s): rebuilt from 5-minute bars", d, n)
+    return daily
+
+
+def fill_days(daily, intraday, today):
+    """(daily with missing past days added, the days added). Volume is only
+    approximate: Yahoo's 5-minute volume is unreliable, so it's scaled to match the days both have."""
+    g = intraday.groupby(intraday.index.date)
+    built = g.agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+    built.index = pd.DatetimeIndex(built.index).tz_localize(CT)
+    both = built.index[built.index.isin(daily.index) & (built.index.date < today)]
+    ratio = (daily.loc[both, "volume"] / built.loc[both, "volume"]).median() if len(both) else 1.0
+    built["volume"] *= ratio if ratio > 0 else 1.0
+    new = built[~built.index.isin(daily.index) & (built.index.date < today) & (built.index > daily.index[0])]
+    if new.empty:
+        return daily, []
+    return pd.concat([daily, new.astype(float)]).sort_index(), list(new.index.date)
 
 
 def get_last_prices(tickers):
