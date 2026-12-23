@@ -303,3 +303,14 @@ def test_no_json_reply_retries_once(monkeypatch):
     monkeypatch.setattr(agents.subprocess, "run", fake_run)
     assert agents.run_claude("grade it", []) == {"ok": True}
     assert len(calls) == 2 and "ONLY the JSON" in calls[1]
+
+
+def test_release_rule_matches_desk_rule():
+    import datetime as dt
+    now = dt.datetime(2026, 12, 23, 8, 48)
+    cfg = {"calendar": {"events": ["2026-12-23 07:30", "2026-12-24 07:30"], "quiet_minutes_before": 15}}
+    for p in (agents.news_prompt("TQQQ", "scalp", now, cfg),
+              agents.orchestrator_prompt("TQQQ", "scalp", now, {}, {}, {}, [], 8, cfg)):
+        assert "next hour" not in p
+        assert "within the next 15 minutes" in p and "07:30" in p and "Minor reports" in p
+    assert "2026-12-24" not in agents.release_rule(cfg, now)

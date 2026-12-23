@@ -260,11 +260,22 @@ JSON: {{"price": number, "score": int, "musts_pass": bool,
  "entry": number, "stop": number, "target": number, "summary": "one sentence"}}"""
 
 
-def news_prompt(ticker, lane, now):
+def release_rule(cfg, now):
+    """The desk's written release rule (RULES.md), with today's listed release times."""
+    c = (cfg or {}).get("calendar", {})
+    mins = c.get("quiet_minutes_before", 15)
+    today = [e[11:] for e in c.get("events", []) if e.startswith(f"{now:%Y-%m-%d}")]
+    listed = f" Today's listed release times (CT): {', '.join(today)}." if today else ""
+    return (f"a major scheduled release (CPI, jobs report, Fed decision) or a release listed in the "
+            f"desk calendar starting within the next {mins} minutes.{listed} Minor reports (home sales, "
+            f"sentiment surveys, regional Fed data) and releases already out do not break this rule")
+
+
+def news_prompt(ticker, lane, now, cfg=None):
     need = ("Lane 2 REQUIRES a named catalyst within about a week (product, guidance, sector news, "
             "conference). Past news does not count." if lane == "catalyst" else
             "Look for anything that makes this a bad trade right now: earnings soon, a halt, an offering, "
-            "a downgrade, a scheduled economic release in the next hour.")
+            f"a downgrade, {release_rule(cfg, now)}.")
     return f"""News and catalyst check for {ticker} ({lane} lane). Time now: {now:%Y-%m-%d %H:%M} CT.
 {need}
 Use Alpha Vantage NEWS_SENTIMENT (last 3 days), the Robinhood earnings calendar, and web search if needed.
@@ -272,12 +283,12 @@ JSON: {{"catalyst": str or null, "catalyst_date": str or null, "earnings_date": 
  "sentiment": "positive"|"neutral"|"negative"|"unknown", "red_flags": [str], "summary": "one sentence"}}"""
 
 
-def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score):
+def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg=None):
     return f"""You are the orchestrator. Decide GO or NO for {ticker} ({lane}) at {now:%H:%M} CT.
 The desk's rule: every MUST passed + score >= {min_score} + no risk problems = GO. Follow it mechanically.
 NO only when a MUST failed, the score is below {min_score} (don't round a 7 up to an 8), the risk manager
 lists a problem, or a red flag breaks a written rule: earnings inside the lane's buffer, a trading halt,
-an offering, an economic release within the next hour, or (lane 2) no real catalyst within about a week.
+an offering, {release_rule(cfg, now)}, or (lane 2) no real catalyst within about a week.
 Softer worries (setup looks marginal, momentum fading, modest volume, small scalp target) are NOT a reason
 for NO: give GO and mention them in the reason so the trader can weigh them.
 
@@ -296,7 +307,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     with cf.ThreadPoolExecutor(2) as ex:
         fv = ex.submit(runner, verifier_prompt(ticker, lane, scanner_note, now), MARKET_READ,
                        a.get("model", "sonnet"), a.get("timeout_seconds", 240))
-        fn = ex.submit(runner, news_prompt(ticker, lane, now), NEWS_READ,
+        fn = ex.submit(runner, news_prompt(ticker, lane, now, cfg), NEWS_READ,
                        a.get("news_model", "haiku"), a.get("timeout_seconds", 240), "WebSearch")
         verifier = fv.result()
         if not verifier.get("price"):          # data hiccup: one retry before grading on nothing
@@ -311,7 +322,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
                                    verifier.get("target"), book, ticker)
     min_score = (rules.needed_score(now, cfg, ticker=ticker) if lane == "scalp"
                  else cfg["pullback"]["min_score"])
-    final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score), [],
+    final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg), [],
                    a.get("model", "sonnet"), a.get("timeout_seconds", 240))
     verdict = str(final.get("verdict", "NO")).upper()
     score = int(final.get("score", verifier.get("score", 0)) or 0)
