@@ -5,6 +5,7 @@ rate-limit heavy use. Quotes (bid/ask) are only fetched for tickers that already
 pass the chart checks, to keep requests low.
 """
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -29,17 +30,27 @@ def _raise_file_limit(want=4096):
 _raise_file_limit()
 
 
+# A few workers that live as long as the program. yfinance opens a cache file per thread, so
+# starting new threads for each download leaked open files (Dec 22); reused workers don't.
+_POOL = ThreadPoolExecutor(6, thread_name_prefix="yahoo")
+
+
+def _history(args):
+    """One ticker's raw bars, or None if Yahoo fails (the others still come through)."""
+    ticker, interval, period = args
+    try:
+        return yf.Ticker(ticker).history(interval=interval, period=period, auto_adjust=False, prepost=False)
+    except Exception as e:
+        log.warning("download failed for %s: %s", ticker, e)
+        return None
+
+
 def get_bars(tickers, interval="5m", period="5d"):
     """Return {ticker: DataFrame[open, high, low, close, volume]} indexed in Central time."""
-    df = yf.download(
-        list(tickers), interval=interval, period=period, group_by="ticker",
-        auto_adjust=False, prepost=False, progress=False, threads=False,   # threads leak a cache file per download
-    )
+    args = [(t, interval, period) for t in dict.fromkeys(tickers)]
     out = {}
-    for t in tickers:
-        try:
-            sub = df[t] if isinstance(df.columns, pd.MultiIndex) else df
-        except KeyError:
+    for (t, _, _), sub in zip(args, _POOL.map(_history, args)):
+        if sub is None or sub.empty:
             log.warning("no data for %s", t)
             continue
         sub = sub.rename(columns=str.lower)

@@ -204,7 +204,7 @@ def test_daily_bars_keep_trading_date(monkeypatch):
     idx = pd.DatetimeIndex(["2026-12-18", "2026-12-21"]).tz_localize("America/New_York")
     raw = pd.DataFrame({"Open": [1.0, 2], "High": [1.0, 2], "Low": [1.0, 2], "Close": [1.0, 2],
                         "Volume": [1.0, 2]}, index=idx)
-    monkeypatch.setattr(data.yf, "download", lambda *a, **k: raw)
+    monkeypatch.setattr(data, "_history", lambda a: raw)
     d = data.get_bars(["X"], interval="1d")["X"]
     assert list(d.index.date) == [dt.date(2026, 12, 18), dt.date(2026, 12, 21)]
     prev, _ = (float(d["close"].iloc[0]), None)
@@ -235,12 +235,27 @@ def test_day_recap_content(tmp_path):
 
 
 
-def test_downloads_without_threads(monkeypatch):
+def test_downloads_reuse_a_few_threads(monkeypatch):
+    """New threads per download leaked open files (Dec 22), so the same workers must be reused."""
+    import threading
     import data
-    seen = {}
-    monkeypatch.setattr(data.yf, "download", lambda *a, **k: seen.update(k) or pd.DataFrame())
-    data.get_bars(["X"])
-    assert seen["threads"] is False          # threaded downloads leaked open files (Dec 22)
+    seen = set()
+
+    class Fake:
+        def __init__(self, t):
+            self.t = t
+
+        def history(self, **k):
+            seen.add(threading.get_ident())
+            if self.t == "BAD":
+                raise OSError("blocked")
+            idx = pd.DatetimeIndex(["2026-12-21 09:30"]).tz_localize("America/New_York")
+            return pd.DataFrame({c: [1.0] for c in ("Open", "High", "Low", "Close", "Volume")}, index=idx)
+    monkeypatch.setattr(data.yf, "Ticker", Fake)
+    for _ in range(10):
+        out = data.get_bars(["A", "BAD", "B", "C"])
+        assert list(out) == ["A", "B", "C"]          # one failure doesn't lose the rest; order kept
+    assert len(seen) <= 6 and threading.get_ident() not in seen
 
 
 def test_evening_scalp_kept_overnight_noted_once():
@@ -253,3 +268,11 @@ def test_evening_scalp_kept_overnight_noted_once():
     book["position"][0]["opened"] = (TODAY - dt.timedelta(days=1)).isoformat()
     later = dict(monitor.evening_alerts(book, d, CFG, TODAY, HOL))
     assert not any("kept past" in t for t in later) and "SOXL (scalp)" in later["Evening positions"]
+
+
+def test_stage_timing_line():
+    ticks = iter([0.0, 0.5, 2.0])
+    st = scanner.Stages(clock=lambda: next(ticks))
+    st.mark("5m bars")
+    st.mark("vwap")
+    assert str(st) == "5m bars 0.5s | vwap 1.5s | total 2.0s"

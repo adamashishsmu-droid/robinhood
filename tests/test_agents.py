@@ -165,6 +165,21 @@ def test_no_repeat_review_within_an_hour(tmp_path, monkeypatch):
     assert agents.used_today(NOW.date(), tmp_path / "usage.json") == 3                  # skips cost nothing
 
 
+def test_restart_after_phone_check_does_not_crash_scan(tmp_path, monkeypatch):
+    """Phone checks save scanner_score null; reloading one used to crash the next scan."""
+    s, _, _, reviews = handoff(tmp_path, monkeypatch)
+    now = dt.datetime.now(scanner.CT).replace(hour=9, minute=0)
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "verdicts.jsonl").write_text(json.dumps(dict(
+        ticker="SOXL", lane="scalp", verdict="NO", score=8, scanner_score=None, time=now.isoformat())) + "\n")
+    monkeypatch.setattr(scanner, "HERE", tmp_path)
+    monkeypatch.setattr(scanner, "windows", lambda n, c: None)
+    s._load_agent_memory()
+    later = now + dt.timedelta(minutes=30)
+    assert s._send_to_agents(res("SOXL", 8), "scalp", later) and reviews == []           # a repeat
+    assert s._send_to_agents(res("SOXL", 9), "scalp", later) and reviews == ["SOXL"]     # score went up
+
+
 def test_no_is_silent_go_buzzes(tmp_path, monkeypatch):
     s, pushes, _, _ = handoff(tmp_path, monkeypatch, verdict="NO")
     s._send_to_agents(res("TZA", 8), "scalp", NOW.replace(hour=9))

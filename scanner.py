@@ -130,6 +130,22 @@ def holidays(cfg):
     return [dt.date.fromisoformat(d) for d in cfg["schedule"]["closed_days"]]
 
 
+class Stages:
+    """Seconds spent in each part of a job, for one "timing" line in the log."""
+    def __init__(self, clock=time.perf_counter):
+        self.clock = clock
+        self.start = self.last = clock()
+        self.parts = []
+
+    def mark(self, name):
+        t = self.clock()
+        self.parts.append(f"{name} {t - self.last:.1f}s")
+        self.last = t
+
+    def __str__(self):
+        return " | ".join(self.parts + [f"total {self.last - self.start:.1f}s"])
+
+
 class DoneToday(set):
     """The once-a-day jobs already run, saved to disk so restarting the scanner
     doesn't re-send the morning lists, pullback tickets, etc."""
@@ -180,9 +196,11 @@ class Scanner:
 
     def scan(self, now, push=True):
         cfg = self.cfg
+        stages = Stages()
         side_of = {t: "bull" for t in cfg["tickers"]["bull"]}
         side_of.update({t: "inverse" for t in cfg["tickers"]["inverse"]})
         bars = data.get_bars(list(side_of) + cfg["market"]["index_etfs"])
+        stages.mark("5m bars")
         if not bars:
             log.error("no market data this cycle (Yahoo down or blocked?)")
             if push and now.date() not in self.data_warned:
@@ -200,8 +218,10 @@ class Scanner:
         else:
             vwaps = one_minute_vwaps(syms)
             note = None
+        stages.mark("vwap")
         mkt, states = rules.market_state(bars, now, cfg, vwaps)
         vix, vix_chg = data.vix_change()
+        stages.mark("vix")
         risk_scale = 0.5 if vix_chg is not None and vix_chg > cfg["market"]["vix_spike_pct"] else 1.0
         log.info("market %s %s | VIX %s (%s%%)%s", mkt,
                  {k: f"{v['price']:.2f}/vwap {v['vwap']:.2f}" for k, v in states.items()},
@@ -223,6 +243,8 @@ class Scanner:
                 rules.apply_quote_and_ticket(r, bid, ask, mkt, now, cfg, risk_scale, loose=heads_up)
             results.append(r)
             self._log_row(now, r)
+        stages.mark("checks+quotes")
+        log.info("timing: scan started %s | %s", now.strftime("%H:%M:%S"), stages)
 
         for r in sorted(results, key=lambda r: (r.musts_pass, r.score), reverse=True):
             fails = [n for n, p, _ in r.musts if not p]
@@ -265,7 +287,9 @@ class Scanner:
                 v = json.loads(ln)
                 if v.get("time", "").startswith(today):
                     t = dt.datetime.fromisoformat(v["time"])
-                    self.agent_last[(v["ticker"], v["lane"])] = (t, v.get("scanner_score", v["score"]), v["verdict"])
+                    # phone checks and morning ideas save scanner_score as null: use the review's own score
+                    seen = v.get("scanner_score")
+                    self.agent_last[(v["ticker"], v["lane"])] = (t, v["score"] if seen is None else seen, v["verdict"])
         except (OSError, ValueError, KeyError):
             pass
 
@@ -463,10 +487,14 @@ class Scanner:
         return False
 
     def _safe(self, fn, *a):
+        name = getattr(fn, "__name__", fn)
+        t0 = time.perf_counter()
         try:
             fn(*a)
         except Exception:
-            log.exception("%s failed; will retry next time", getattr(fn, "__name__", fn))
+            log.exception("%s failed; will retry next time", name)
+        finally:
+            log.info("timing: %s took %.1fs", name, time.perf_counter() - t0)
 
     def start_commands(self, now_fn):
         """Listen for phone commands (iPhone Shortcuts -> private ntfy topic) when one is set up."""
