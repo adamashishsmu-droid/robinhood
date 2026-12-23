@@ -22,6 +22,7 @@ Position monitor and evening alerts are price-based and can be acted on directly
 | 3. Earnings swing | List of uptrending names with earnings within a week | 8:40 |
 | Position monitor | Near stop or target, +1R (move stop to breakeven), price watches | Every 5 min, 8:30–3:00 |
 | Evening check | Close below 50 SMA (pullback exit), time stops, P&L summary, tomorrow's pullback watchlist | 3:10 |
+| Save price bars | Keeps the day's 5-minute bars for backtests | After the evening check |
 | Flatten reminder | "Flatten scalps by 2:25" | 2:20 |
 
 Cost: $0. Data comes from Yahoo Finance, phone alerts from the free ntfy app, and it runs on your Mac.
@@ -270,6 +271,18 @@ list. This uses your Claude plan's normal usage.
 
 `python3 backtest.py` replays lane 4 (pullback) on 2 years of daily bars with the scanner's own checks and exit rules, saves `logs/backtest.json` and shows it on the dashboard. `--no-breakeven` tests the rules without the +1R stop move. It doesn't cover the other lanes: catalyst and earnings swings need news.
 
-The current scalp rules come from a separate 58-day test on 5-minute bars (Dec 22, 2026), which this
-script doesn't reproduce. The edge it found was thin, about +0.04R per trade after 1¢ of slippage, and
-2¢ of slippage wiped it out.
+`python3 scalp_backtest.py` replays lane 1 (scalp) on saved 5-minute bars and compares the live rules
+with a naive baseline, after 0, 1 and 2 cents of costs. `--since 2026-12-23` uses only days the
+rules weren't chosen on. It uses the scanner's own stop and score, which can differ from the agents'.
+
+The current scalp rules came from the first version of this test (Oct 1 to Dec 22, 2026). They averaged
++0.058R per trade after 1¢ of costs and +0.020R after 2¢. Both 95% ranges include zero, so the edge
+isn't proven.
+
+Every run of either backtest is kept in its own file under `archive/runs/` with the commit, settings and
+a fingerprint of the data.
+
+**Saved price bars:** Yahoo only keeps about 60 days of 5-minute bars, so after the evening check the
+scanner saves the day's bars for the scalp tickers, SPY and QQQ in `archive/bars_5m/`. Missed days are
+filled in on the next run. Run `python3 research_store.py` to do it by hand. `archive/` stays on this Mac
+(gitignored), so back it up yourself.

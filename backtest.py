@@ -25,6 +25,7 @@ import tomllib
 
 import pandas as pd
 
+import research_store
 import swing
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -160,6 +161,7 @@ def main():
     cfg = tomllib.loads((HERE / "config.toml").read_text())
     uni = [t for t in cfg["swing"]["universe"] if t not in cfg["swing"].get("exclude", [])]
     bars = data.get_daily(uni + ["SPY", "QQQ"], period=f"{args.years + 1}y")
+    data_print = research_store.frames_fingerprint(bars)
     mk = market_flags(bars.pop("SPY", None), bars.pop("QQQ", None))
     start = pd.Timestamp(dt.date.today() - dt.timedelta(days=365 * args.years)).tz_localize(data.CT)
     trades = [t for t in run(bars, cfg, mk, not args.no_breakeven) if pd.Timestamp(t["date"]).tz_localize(data.CT) >= start]
@@ -168,6 +170,9 @@ def main():
                   breakeven=not args.no_breakeven, summary=summarize(trades), trades=trades)
     OUT.parent.mkdir(exist_ok=True)
     (OUT.with_name("backtest_no_be.json") if args.no_breakeven else OUT).write_text(json.dumps(result, indent=1))
+    # the file above is the latest run for the dashboard; this one is kept for good
+    research_store.save_run("pullback", result, dict(pullback=cfg["pullback"], swing=cfg["swing"], years=args.years,
+                                                     breakeven=not args.no_breakeven), data_print)
     print(text(result))
 
 

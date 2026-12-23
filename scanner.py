@@ -41,6 +41,7 @@ import data
 import indicators as ind
 import monitor
 import positions as pos
+import research_store
 import rules
 import scorecard
 import term
@@ -562,6 +563,7 @@ class Scanner:
                     self._safe(self.evening_job, now)
                     if agents.enabled(cfg):
                         self._safe(self.review_job, now)
+                    self._safe(self.archive_job, now)
                 if until_evening and ((now.date(), "evening") in self.done or now >= ev + dt.timedelta(hours=3)):
                     log.info("evening check done: scanner stopping until the next trading day")
                     return "done"
@@ -687,6 +689,13 @@ class Scanner:
         if push and watch:
             alerts.push(self.cfg, "Pullback watchlist for tomorrow", "\n".join(watch),
                         priority="default", tags="crescent_moon")
+
+    def archive_job(self, now):
+        """Keep the day's 5-minute bars for backtests (Yahoo drops them after about 60 days)."""
+        r = research_store.save_bars(self.cfg, now)
+        log.info("bars archive: %s day file(s) written, %s bars added%s%s", r["days"], r["added"],
+                 f", {r['differ']} saved bars differ from Yahoo now (kept as saved)" if r["differ"] else "",
+                 f", no data for {', '.join(r['missing'])}" if r["missing"] else "")
 
     def _claude_ask(self, title, prompt):
         c = self.cfg["claude"]
