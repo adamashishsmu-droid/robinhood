@@ -323,6 +323,10 @@ class Scanner:
         sid = signals.record(self.cfg, r.ticker, lane, now, agents.LOGS / "signals.jsonl", score=r.score, price=r.price,
                              market=getattr(r, "market", None), entry=k.get("entry"), stop=k.get("stop"),
                              target=k.get("target"), failed=[n for n, ok, _ in r.musts + r.grades if not ok])
+        if agents.info_only(self.cfg, lane):     # no proven edge: dashboard only, no review, no push
+            agents.log_event(r.ticker, lane, f"unproven, info only: {r.score}/10 at {r.price:.2f}" + (
+                f" (entry {k['entry']:.2f}, stop {k['stop']:.2f}, target {k['target']:.2f})" if k else ""), now)
+            return True
         if not agents.enabled(self.cfg):
             return False
         try:
@@ -630,7 +634,7 @@ class Scanner:
             key = (now.date(), "pb ticket " + r.ticker)
             if push and key not in self.done:
                 self.done.add(key)
-                if self.cfg["alerts"].get("mode", "heads_up") == "heads_up":
+                if agents.info_only(self.cfg, "pullback") or self.cfg["alerts"].get("mode", "heads_up") == "heads_up":
                     if self._send_to_agents(r, "pullback", now):
                         continue
                     title, body = rules.format_heads_up(r, "pullback")
@@ -708,7 +712,8 @@ class Scanner:
                 alerts.push(self.cfg, title, body, priority="default", tags="crescent_moon")
         _, watch = self.pullback_job(now, push=False, watchlist_mode=True)
         if push and watch:
-            alerts.push(self.cfg, "Pullback watchlist for tomorrow", "\n".join(watch),
+            note = " (unproven, info only)" if agents.info_only(self.cfg, "pullback") else ""
+            alerts.push(self.cfg, "Pullback watchlist for tomorrow" + note, "\n".join(watch),
                         priority="default", tags="crescent_moon")
 
     def archive_job(self, now):

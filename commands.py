@@ -213,7 +213,8 @@ class Commands:
         v = agents.review(cfg, ticker, lane, "requested from the phone", now, source="phone")
         w = sc.windows(now, cfg)
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
-        self.push(title, body, priority="high" if v["verdict"] == "GO" else "default")
+        go = v["verdict"] == "GO" and not agents.info_only(cfg, lane)
+        self.push(title, body, priority="high" if go else "default")
 
     def do_bought(self, ticker, price, shares=None):
         import positions as pos

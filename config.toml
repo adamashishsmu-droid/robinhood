@@ -13,6 +13,9 @@ repeat_minutes = 30              # don't re-alert the same ticker within this wi
 #             (looser first pass, because Yahoo's volume/VWAP can't be trusted).
 # "ticket":   pushes are full buy tickets (only with a reliable data source).
 mode = "heads_up"
+# Lane 4 pullbacks failed a test on stocks outside the list below, so they are info only: listed on the
+# dashboard, no review and no buy push. true turns the GO pushes back on.
+pullback_go = false
 
 [schedule]
 open = "08:30"                   # Central time

@@ -250,7 +250,8 @@ def agent_reviews_html(cfg, today, now=None):
     for v in verdicts:
         reviewed[(v["ticker"], v["lane"])] = max(reviewed.get((v["ticker"], v["lane"]), ""), v["time"])
     for v in reversed(verdicts):
-        go = v.get("verdict") == "GO"
+        info = v.get("verdict") == "GO" and agents.info_only(cfg, v["lane"])
+        go = v.get("verdict") == "GO" and not info
         rows = "".join(
             f"<tr><td><span class='tag {'must' if c.get('kind') == 'MUST' else 'grade'}'>{e(str(c.get('kind', '')))}</span></td>"
             f"<td>{e(str(c.get('name', '')))}</td><td>{e(str(c.get('value', '')))}</td>"
@@ -266,7 +267,7 @@ def agent_reviews_html(cfg, today, now=None):
                 extra.append(f"<b>{label}:</b> {e(str(n[key]))}")
         extra += [f"<b>Flag:</b> {e(str(f))}" for f in v.get("problems", []) + n.get("red_flags", [])]
         cards.append(f"""<details class='alert k-{'go' if go else 'no'}'><summary>
-  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'NO'}</span>
+  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'NO'}</span>
   <span class=a-title>{e(v['ticker'])} {e(v['lane'])} {v.get('score', '?')}/10 · {e(v.get('reason', '')[:140])}</span></summary>
   <div class=review>{'<div class=table-wrap><table class=ledger><tbody>' + rows + '</tbody></table></div>' if rows else ''}
   {''.join(f'<p class=sub>{x}</p>' for x in extra)}
@@ -277,12 +278,17 @@ def agent_reviews_html(cfg, today, now=None):
     # only setups that never got a look: drop repeats of a review, and skips a later review covered
     held = [ev for k, ev in latest.items()
             if not ev["why"].startswith("repeat") and reviewed.get(k, "") <= ev["time"]]
-    held = sorted(held, key=lambda x: x["time"], reverse=True)[:12]
+    held = sorted(held, key=lambda x: x["time"], reverse=True)
+    unproven = [ev for ev in held if agents.info_only(cfg, ev["lane"])]      # own list, so scalps can't crowd it out
+    held = [ev for ev in held if ev not in unproven][:12]
+    items = lambda evs: "".join(f"<li><span class=sub>{e(x['time'][11:16])}</span> <b>{e(x['ticker'])}</b> {e(x['lane'])} · "
+                                f"{e(x['why'])}</li>" for x in evs)
+    unproven_html = ("<div class=sub style='margin-top:10px'>Pullback setups today (unproven, info only, no push):</div>"
+                     f"<ul class=plain>{items(unproven)}</ul>") if unproven else ""
     held_html = ("<div class=sub style='margin-top:10px'>Not reviewed today (latest per ticker):</div><ul class=plain>" +
-                 "".join(f"<li><span class=sub>{e(x['time'][11:16])}</span> <b>{e(x['ticker'])}</b> {e(x['lane'])} · "
-                         f"{e(x['why'])}</li>" for x in held) + "</ul>") if held else ""
+                 items(held) + "</ul>") if held else ""
     body = "".join(cards) or "<div class=sub>No agent reviews yet today.</div>"
-    return f"<section class=card>{head}<div class=alerts style='margin-top:10px'>{body}</div>{held_html}</section>"
+    return f"<section class=card>{head}<div class=alerts style='margin-top:10px'>{body}</div>{unproven_html}{held_html}</section>"
 
 
 def backtest_html():
@@ -304,7 +310,8 @@ def backtest_html():
     return (f"<section class=card><div class=score-grid>{tile('8+/10 tickets (avg R)', s['ticket'])}"
             f"{tile('Under 8, MUSTs pass', s['below'])}</div>"
             f"<p class=sub>{html.escape(res['start'])} to {html.escape(res['end'])}, {res['tickers']} stocks, daily bars. "
-            f"Exits: {html.escape(exits)}. No past earnings filter.</p>"
+            f"Exits: {html.escape(exits)}. No past earnings filter. <b>Unproven:</b> a good result here did not hold up on "
+            "stocks outside this list.</p>"
             "<div class=table-wrap><table class=ledger><thead><tr><th>Score</th><th>Trades</th><th>Winners</th>"
             f"<th>Avg R</th></tr></thead><tbody>{rows}</tbody></table></div></section>")
 

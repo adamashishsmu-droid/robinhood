@@ -17,7 +17,7 @@ Position monitor and evening alerts are price-based and can be acted on directly
 | Lane | What the scanner does | When (CT) |
 |---|---|---|
 | 1. Scalp | Full checks on 5-min bars, ticket with shares / limit / OCO | Every 5 min, 8:45–2:10 |
-| 4. Pullback swing | Full checks on daily bars, GTC OCO ticket (best one only) | 8:50, 10:00, 11:30, 1:30 |
+| 4. Pullback swing (info only) | Full checks on daily bars; the best one is listed on the dashboard, no push | 8:50, 10:00, 11:30, 1:30 |
 | 2. Catalyst swing | Technical MUSTs only. The candidate list goes to you (or Claude) to find the catalyst | 8:40 |
 | 3. Earnings swing | List of uptrending names with earnings within a week | 8:40 |
 | Position monitor | Near stop or target, +1R (move stop to breakeven), price watches | Every 5 min, 8:30–3:00 |
@@ -245,7 +245,8 @@ Every number is in `config.toml`, with the same values as LEDGER.md.
 - Ticket: entry = ask + 5¢, target +1.2%. The stop is the lower of the 30-minute low and 1 ATR below entry. Risk is at most $50 and the position at most $4,000.
 - VWAP is taken from 1-minute bars. If price is within 0.2% of VWAP, the ticket tells you to confirm on Fidelity.
 
-**Lane 4, pullback swing**
+**Lane 4, pullback swing (unproven, info only)**
+- The good backtest result didn't hold up on stocks outside the list, so setups get no review and no buy push. They're listed on the dashboard under Agent reviews. A check you ask for still runs and says "Info only". `pullback_go = true` under `[alerts]` in config.toml turns the pushes back on.
 - MUSTs:
   - 20 SMA above a rising 50 SMA (higher than 10 days ago).
   - Price within 3% of the 20 SMA, or touched it in the last 3 sessions, and above the 50 SMA.

@@ -67,11 +67,37 @@ def test_go_verdict_and_push(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "LOGS", tmp_path)
     v = agents.review(CFG, "UPS", "pullback", "~8/10", NOW, runner=fake_runner(), book=EMPTY, grader=graded())
     assert v["verdict"] == "GO"
-    title, body = agents.format_verdict(v, CFG)
+    title, body = agents.format_verdict(v, dict(CFG, alerts=dict(CFG["alerts"], pullback_go=True)))
     assert title == "GO: UPS pullback 8/10, buy 58 @ 111.47"
     assert "OCO: target 121.30 / stop 106.33 (plain stop, not stop-limit)" in body
     assert "Risk $298.12" in body and "Earnings: 2027-01-26" in body
     assert (tmp_path / "verdicts.jsonl").exists()
+
+
+def test_asked_for_pullback_check_is_info_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner(), book=EMPTY, grader=graded())
+    title, body = agents.format_verdict(v, CFG)
+    assert title == "Info only: UPS pullback 8/10, passes the rules (unproven)"
+    assert body.startswith("Not a buy signal") and "Buy 58" not in body and "stop 106.33" in body
+    assert agents.info_only({}, "pullback") and not agents.info_only(CFG, "scalp")       # missing setting = off
+
+
+def test_pullback_scan_sends_no_push(tmp_path, monkeypatch):
+    """A 10/10 pullback goes to the dashboard list only: no push, no review, no slot used, in either mode."""
+    for i, mode in enumerate(("heads_up", "ticket")):
+        s, pushes, recorded, reviews = handoff(tmp_path / str(i), monkeypatch)
+        base = dict(s.cfg, alerts=dict(s.cfg["alerts"], mode=mode, pullback_go=False))
+        r = res("UPS", 10)
+        r.ticket = dict(entry=111.47, stop=106.33, target=121.30)
+        monkeypatch.setattr(scanner.daily_jobs, "pullback_scan", lambda *a: ([(r, "UPS pullback", "BUY 58 UPS")], [], []))
+        s.cfg, s.done = base, set()
+        s.pullback_job(NOW)
+        assert pushes == [] and reviews == []
+        assert "unproven, info only: 10/10" in recorded[-1][1] and "stop 106.33" in recorded[-1][1]
+        s.cfg, s.done = dict(base, alerts=dict(base["alerts"], pullback_go=True)), set()
+        s.pullback_job(NOW)
+        assert len(pushes) == 1                                           # the switch turns them back on
 
 
 def test_code_overrules_a_bad_go(tmp_path, monkeypatch):

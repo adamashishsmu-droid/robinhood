@@ -245,6 +245,11 @@ def log_event(ticker, lane, why, now, path=None):
         pass
 
 
+def info_only(cfg, lane):
+    """True for a lane with no proven edge: its setups are shown but never pushed as something to buy."""
+    return lane == "pullback" and not cfg.get("alerts", {}).get("pullback_go", False)
+
+
 # ---------- risk manager (Python, never a model) ----------
 def risk_ticket(cfg, lane, entry, stop, target, book, ticker, risk_scale=1.0):
     """Shares, dollar risk and the hard limits. Returns (ticket or None, problems list)."""
@@ -441,11 +446,15 @@ def format_verdict(v, cfg, flat_by=None):
     k = v.get("ticket")
     fails = [c["name"] for c in v["verifier"].get("checks", []) if not c.get("pass")]
     if v["verdict"] == "GO" and k:
-        title = f"GO: {t} {lane} {v['score']}/10, buy {k['shares']} @ {k['entry']:.2f}"
+        info = info_only(cfg, lane)
+        title = (f"Info only: {t} {lane} {v['score']}/10, passes the rules (unproven)" if info else
+                 f"GO: {t} {lane} {v['score']}/10, buy {k['shares']} @ {k['entry']:.2f}")
         if v.get("news", {}).get("news_source") == "none":
             title += " (news not checked)"
         how = "MARGIN, marketable limit" if lane == "scalp" else "limit, GTC OCO"
-        lines = [f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
+        lines = [f"Not a buy signal: {lane}s failed the test on new stocks. Levels if you take it anyway: "
+                 f"{k['shares']} shares @ {k['entry']:.2f}. Cost ${k['cost']:,.2f}." if info else
+                 f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
                  f"OCO: target {k['target']:.2f} / stop {k['stop']:.2f} (plain stop, not stop-limit).",
                  f"Risk ${k['risk']:,.2f} · reward ${k['reward']:,.2f}."]
         if lane == "scalp":

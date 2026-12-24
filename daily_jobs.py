@@ -45,7 +45,7 @@ def pullback_scan(cfg, today, holidays=(), watchlist_mode=False):
         r = swing.pullback_checks(t, d, cfg, market_ok=mkt_ok, today=today)
         fails = [n for n, ok, _ in r.musts if not ok]
         if watchlist_mode and fails == ["Turned up"]:
-            watch.append(f"{t} {r.price:.2f}: buy only if it trades above {float(d['high'].iloc[-1]):.2f} "
+            watch.append(f"{t} {r.price:.2f}: turns up if it trades above {float(d['high'].iloc[-1]):.2f} "
                          f"(20 SMA {r.stats['sma20']:.2f}, T1 {r.stats['swing_high']:.2f})")
             continue
         if not r.musts_pass:

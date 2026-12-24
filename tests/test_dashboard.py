@@ -141,6 +141,22 @@ def test_agent_reviews_card(tmp_path, monkeypatch):
     assert "SPXS</b> scalp · scanner" not in h and "TNA</b>" not in h      # reviewed later / repeat
 
 
+def test_pullbacks_are_listed_as_info_only(tmp_path, monkeypatch):
+    import agents
+    monkeypatch.setattr(dashboard, "LOGS", tmp_path)
+    monkeypatch.setattr(agents, "LOGS", tmp_path)
+    cfg = scanner.load_cfg()
+    row = lambda t, tk, lane, why: json.dumps({"time": f"2026-12-22T{t}:00-06:00", "ticker": tk, "lane": lane, "why": why})
+    (tmp_path / "agent_events.jsonl").write_text("\n".join(
+        [row("08:50", "UPS", "pullback", "unproven, info only: 9/10 at 111.43")]
+        + [row(f"09:{i:02d}", f"T{i}", "scalp", "scanner 6/10") for i in range(15)]))
+    (tmp_path / "verdicts.jsonl").write_text(json.dumps({"time": "2026-12-22T10:00:00-06:00", "ticker": "HD",
+                                                         "lane": "pullback", "verdict": "GO", "score": 8}))
+    h = dashboard.agent_reviews_html(cfg, dt.date(2026, 12, 22), dt.datetime(2026, 12, 22, 11, 0, tzinfo=scanner.CT))
+    assert "UPS</b> pullback · unproven, info only: 9/10" in h            # not crowded out by 15 later scalps
+    assert "<span class=a-kind>INFO</span>" in h and "<span class=a-kind>GO</span>" not in h
+
+
 def test_scorecard_card(tmp_path, monkeypatch):
     monkeypatch.setattr(dashboard, "LOGS", tmp_path)
     (tmp_path / "scorecard.json").write_text(json.dumps({"a": {
