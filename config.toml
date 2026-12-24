@@ -15,7 +15,7 @@ repeat_minutes = 30              # don't re-alert the same ticker within this wi
 mode = "heads_up"
 # The master switch for GO alerts. false: reviews still run and are saved, but every push says "Test only"
 # and has no ticket. true: a GO comes with the exact ticket.
-go_pushes = false
+go_pushes = true
 # Lane 4 pullbacks failed a test on stocks outside the list below, so they are info only: listed on the
 # dashboard, no review and no buy push. true turns the GO pushes back on.
 pullback_go = false
