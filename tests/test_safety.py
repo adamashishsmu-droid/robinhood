@@ -11,6 +11,7 @@ import pytest
 import agents
 import alerts
 import commands
+import data
 import data_checks
 import live_grades as lg
 import positions as pos
@@ -71,8 +72,83 @@ def test_ordinary_red_flags_do_not_block():
     assert review(news=dict(NEWS, red_flags=["Chip stocks are weak today", None]))["verdict"] == "GO"
 
 
+def test_an_unconfirmed_check_is_not_a_broken_rule():
+    """Dec 24, 2026: SOXL 8/10 passed everything and got a NO because the calendar "couldn't be confirmed"."""
+    no = lambda why, **k: review({"verdict": "NO", "rule_broken": why, "reason": "x"}, **k)
+    for why in (None, "news and calendar could not be confirmed", "must", "score", "risk"):
+        assert no(why)["verdict"] == "GO"
+    for why in ("halt", "offering", "release", "earnings", "Trading halt reported", "Fed decision in 10 minutes", "CPI due",
+                "trading suspended", "secondary share sale", "release window not confirmed"):
+        v = no(why)
+        assert v["verdict"] == "NO" and v["rule_broken"] == why
+    assert no("must", grade=dict(GRADE, musts_pass=False))["verdict"] == "NO"          # Python's own checks still rule
+
+
+def heads(*reached, rows=(), failed=(), **since):
+    return dict(rows=list(rows), reached=list(reached), failed=list(failed), since=since)
+
+
+def test_headlines_come_from_python(monkeypatch):
+    asked, unread = [], dict(NEWS, news_source="none")
+    monkeypatch.setattr(data, "headlines", lambda t, now: asked.append(t) or heads("TQQQ", "QQQ"))
+    assert review(news=unread)["news"]["news_source"] == "news feed"
+    assert asked == [["TQQQ", "QQQ"]]
+    assert review(news=RuntimeError("timeout"))["verdict"] == "NO"                     # headlines nobody judged don't count
+    assert review(news={})["verdict"] == "NO"
+    for got in (None, heads("QQQ", failed=["TQQQ"])):                                  # QQQ's news isn't TQQQ's
+        monkeypatch.setattr(data, "headlines", lambda t, now: got)
+        assert review(news=unread)["verdict"] == "NO"
+        assert review(news=dict(NEWS, news_source="web search only"))["verdict"] == "GO"
+    assert set(CFG["tickers"]["bull"] + CFG["tickers"]["inverse"]) <= set(CFG["news"]["underlying"])
+
+
+def test_news_prompt_says_what_is_missing():
+    p = agents.news_prompt("MSTU", "scalp", NOW, CFG, heads("MSTR", failed=["MSTU"], MSTR="2026-12-22 08:00"))
+    assert "MSTR list only goes back to 2026-12-22 08:00" in p and "No Yahoo headlines came back for MSTU" in p
+    assert "could not be fetched" in agents.news_prompt("MSTU", "scalp", NOW, CFG)
+    assert "no listed release" in agents.calendar_note(CFG, NOW)
+    assert "out of date" in agents.calendar_note(CFG, dt.datetime(2027, 3, 17, 12, 50, tzinfo=CT))
+    assert "due at 13:00" in agents.calendar_note(CFG, dt.datetime(2027, 1, 27, 12, 50, tzinfo=CT))
+
+
+def test_yahoo_headlines_are_dated_and_failures_are_not_empty_news(monkeypatch):
+    row = lambda day, title: {"content": {"pubDate": f"2026-12-{day}T14:00:00Z", "title": title}}
+    feeds = {"NVDA": [row(20, "older"), row(22, "today"), row(18, "too old"), row(23, "future"), {"bad": 1}],
+             "OLD": [row(10, "x")], "BUSY": [row(22, str(i)) for i in range(50)]}
+
+    class Ticker:
+        def __init__(self, t):
+            if t == "DOWN":
+                raise OSError("offline")
+            self.t = t
+
+        def get_news(self, count):
+            if self.t == "SLOW":
+                time.sleep(0.5)
+            return feeds.get(self.t, [])
+    monkeypatch.setattr(data.yf, "Ticker", Ticker)
+    got = data.headlines(["DOWN", "NVDA"], NOW)
+    assert [h["title"] for h in got["rows"]] == ["today", "older"]
+    assert (got["reached"], got["failed"], got["since"]) == (["NVDA"], ["DOWN"], {})
+    assert data.headlines(["OLD"], NOW)["rows"] == []
+    assert data.headlines(["DOWN", "EMPTY"], NOW) is None
+    busy = data.headlines(["BUSY"], NOW)
+    assert len(busy["rows"]) == 25 and busy["since"] == {"BUSY": "2026-12-22 08:00"}
+    t0 = time.monotonic()
+    assert data.headlines(["SLOW", "NVDA"], NOW, timeout=0.1)["failed"] == ["SLOW"]
+    assert time.monotonic() - t0 < 0.4
+
+
+def test_wide_spread_is_on_the_ticket():
+    push = lambda ask: agents.format_verdict(review(grade=dict(GRADE, quote=dict(bid=50.00, ask=ask))), CFG)
+    title, body = push(50.09)
+    assert title.endswith("(spread 9c, needs 1c)") and body.startswith("The spread was 9 cents when graded")
+    title, body = push(50.01)
+    assert "spread" not in title and body.startswith("Buy ")
+
+
 def test_retry_does_not_inherit_the_first_attempts_news(monkeypatch):
-    feed = [dict(name=agents.AV + "NEWS_SENTIMENT", ok=True, text='{"feed": []}')]
+    feed = [dict(name="WebSearch", ok=True, text="headlines")]
     answers = [("no json", feed), ('{"blocks": []}', [])]
     monkeypatch.setattr(agents, "call_claude", lambda *a: answers.pop(0))
     assert agents.run_claude("x", agents.NEWS_READ)["news_source"] == "none"

@@ -135,7 +135,6 @@ def test_raw_tool_replies_reach_python(monkeypatch):
     assert [(r["name"], r["ok"]) for r in got] == [(agents.AV + "NEWS_SENTIMENT", True), ("WebSearch", True)]
     assert agents.news_status(got) == "web search only"
     assert agents.news_status(got[:1]) == "none"
-    assert agents.news_status([dict(name=agents.AV + "NEWS_SENTIMENT", ok=True, text='{"feed": []}')]) == "news feed"
 
 
 def test_news_source_comes_from_the_replies_not_the_model(monkeypatch):

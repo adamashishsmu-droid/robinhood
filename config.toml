@@ -140,6 +140,10 @@ near_target_pct = 1.0
 earnings_warn_days = 5           # evening push when a holding (or its underlying) reports within this
 underlying = { MUU = "MU" }      # leveraged ETFs: watch the real company's earnings
 
+[news]
+# Headlines come from Yahoo (free, no key). For a leveraged ETF the real news is about what it tracks.
+underlying = { TQQQ = "QQQ", SQQQ = "QQQ", SOXL = "SOXX", SOXS = "SOXX", SPXL = "SPY", SPXS = "SPY", TNA = "IWM", TZA = "IWM", NVDL = "NVDA", TSLL = "TSLA", TSLQ = "TSLA", GGLL = "GOOGL", MSTU = "MSTR", MSTZ = "MSTR", ERY = "XLE", TECS = "XLK", MUU = "MU" }
+
 [moves]
 # Big-move alerts on everything you hold (positions.toml), every 5 min during market hours.
 # A level is a multiple of the stock's normal daily range (14-day ATR) away from

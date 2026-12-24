@@ -206,7 +206,7 @@ push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). R
 | Scanner (Python) | flags possible setups | every 5 min |
 | Grader (Python) | scalps and pullbacks: an agent fetches Robinhood bars and quotes, Python does every check, score and stop | each alert |
 | Verifier | lane 2 only: a model judges the checks, Python adds up the score | morning ideas |
-| News & catalyst | Alpha Vantage news, earnings dates, web search | each alert |
+| News & catalyst | Yahoo headlines (fetched by Python), earnings dates, web search | each alert |
 | Risk manager (Python) | shares, $ risk, caps, same-stock rule | each alert |
 | Orchestrator | GO or NO; code overrules any GO that breaks a hard rule | each alert |
 | Morning ideas | reviews up to 3 catalyst ideas | 8:40 CT |

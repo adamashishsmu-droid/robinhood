@@ -6,7 +6,7 @@ pass the chart checks, to keep requests low.
 """
 import datetime as dt
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -165,6 +165,54 @@ def next_earnings(ticker):
     except Exception as e:
         log.warning("earnings lookup failed for %s: %s", ticker, e)
         return None
+
+
+# Headlines get their own workers, so a big price download can't hold them up.
+_NEWS_POOL = ThreadPoolExecutor(4, thread_name_prefix="headlines")
+
+
+def _news(ticker):
+    return yf.Ticker(ticker).get_news(count=50)
+
+
+def headlines(tickers, now, days=3, limit=25, timeout=8):
+    """Yahoo headlines from the last few days, or None if Yahoo gave no news for any of the tickers.
+    {"rows": [{"ticker", "time", "title", "source"}], newest first, "reached": [tickers], "failed": [tickers],
+     "since": {ticker: oldest time covered}, only for a list that doesn't go back the full `days`}
+    A ticker Yahoo has no articles for counts as failed. `timeout` is for all of them together."""
+    jobs = {t: _NEWS_POOL.submit(_news, t) for t in dict.fromkeys(tickers)}
+    wait(jobs.values(), timeout=timeout)
+    out = dict(rows=[], reached=[], failed=[], since={})
+    for t, job in jobs.items():
+        try:
+            if not job.done():
+                job.cancel()
+                raise TimeoutError("too slow")
+            raw = job.result() or []
+        except Exception as e:
+            log.warning("headlines failed for %s: %s", t, e)
+            raw = []
+        rows = []
+        for r in raw:
+            try:
+                c = r["content"]
+                at = dt.datetime.fromisoformat(c["pubDate"].replace("Z", "+00:00")).astimezone(CT)
+                rows.append((at, dict(ticker=t, time=f"{at:%Y-%m-%d %H:%M}", title=" ".join(c["title"].split())[:200],
+                                      source=str((c.get("provider") or {}).get("displayName") or "Yahoo"))))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        if not rows:
+            out["failed"].append(t)
+            continue
+        out["reached"].append(t)
+        rows.sort(key=lambda x: x[0], reverse=True)
+        recent = [x for x in rows if dt.timedelta(0) <= now - x[0] <= dt.timedelta(days=days)]
+        kept = recent[:limit]
+        if kept and (len(recent) > limit or now - rows[-1][0] < dt.timedelta(days=days)):
+            out["since"][t] = kept[-1][1]["time"]
+        out["rows"] += [x[1] for x in kept]
+    out["rows"].sort(key=lambda x: x["time"], reverse=True)
+    return out if out["reached"] else None
 
 
 SECTOR_ETF = {

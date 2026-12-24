@@ -107,18 +107,19 @@ def full_path(cfg, texts, ticker, now, change=lambda t: t):
     """Raw replies -> grade -> risk -> verdict -> push text, with nothing sent or saved in logs/."""
     import data
     import data_checks
-    keep = agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop
+    keep = agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines
     cfg = dict(cfg, alerts=dict(cfg["alerts"], go_pushes=True))
     with tempfile.TemporaryDirectory() as tmp:
         agents.LOGS, data.vix_change = Path(tmp), lambda: (16.0, 0.0)
         agents.lost_today, trial.live_stop = lambda day: 0.0, lambda: ""
+        data.headlines = lambda *a, **k: None
         try:
             grader = lambda c, t, lane, n: lg.grade(c, t, lane, n, clock=lambda: now, fetcher=data_checks.checked_fetch(
                 t, lane, lambda calls, _: change(texts), lambda: now))
             v = agents.review(cfg, ticker, "scalp", "verify", now, runner=fake_team, book=EMPTY_BOOK, grader=grader)
             return v, *agents.format_verdict(v, cfg, "2:25")
         finally:
-            agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop = keep
+            agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines = keep
 
 
 def a_trend(cfg, end):
