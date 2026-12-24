@@ -801,7 +801,7 @@ def status(s, now):
               f"{clock(w['first_entry'])}-{clock(w['last_entry'])}, flat by {clock(w['flat'])}, "
               f"evening check {clock(ev)}")
     gap = agents.calendar_gap(cfg, now.date())
-    print("!! " + gap if gap else "OK Release calendar has entries for the next week")
+    print("!! " + gap if gap else "OK Release calendar has entries for the next 3 weeks")
     done = sorted(j for d, j in s.done if d == now.date())
     print("-- Already sent today: " + (", ".join(done) or "nothing yet"))
     book = pos.load()

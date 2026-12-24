@@ -318,8 +318,8 @@ def release_rule(cfg, now):
             f"sentiment surveys, regional Fed data) and releases already out do not break this rule")
 
 
-def calendar_gap(cfg, today, days=7):
-    """A warning when no release is listed for the next week, since the 15-minute rule then does nothing."""
+def calendar_gap(cfg, today, days=21):
+    """A warning when no release is listed for the next 3 weeks (CPI, jobs and the Fed are never that far apart), since the 15-minute rule then does nothing."""
     events = (cfg or {}).get("calendar", {}).get("events", [])
     end = today + dt.timedelta(days=days)
     if any(today <= dt.date.fromisoformat(e[:10]) <= end for e in events):

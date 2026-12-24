@@ -139,6 +139,13 @@ def test_calendar_gap():
     day = dt.date(2027, 1, 4)
     assert "nothing listed" in agents.calendar_gap({"calendar": {"events": ["2026-12-23 07:30"]}}, day)
     assert agents.calendar_gap({"calendar": {"events": ["2027-01-08 07:30"]}}, day) == ""
+    assert agents.calendar_gap(CFG, dt.date(2026, 12, 24)) == ""                  # a quiet week isn't a gap
+    assert agents.calendar_gap(CFG, dt.date(2027, 1, 28))                         # February still to add
+
+
+def test_fed_day_blocks_scalps_for_15_minutes():
+    at = lambda h, m: lg.entry_window(dt.datetime(2027, 1, 27, h, m, tzinfo=CT), CFG)[0]
+    assert at(12, 44) and not at(12, 45) and not at(12, 59) and at(13, 0)
 
 
 # ---------- old and missing prices ----------

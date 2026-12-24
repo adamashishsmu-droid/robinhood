@@ -29,7 +29,14 @@ closed_days = ["2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-
 
 # Economic releases: no new ticket in the 15 min before. Format "YYYY-MM-DD HH:MM" (CT).
 [calendar]
-events = ["2026-12-23 07:30"]
+# Sources: OMB "Schedule of Release Dates for Principal Federal Economic Indicators for 2027" (CPI, jobs)
+# and federalreserve.gov (Fed decision, 1:00 CT on the meeting's second day).
+events = [
+    "2026-12-23 07:30",
+    "2027-01-08 07:30",          # jobs report (December)
+    "2027-01-13 07:30",          # CPI (December)
+    "2027-01-27 13:00",          # Fed decision
+]
 quiet_minutes_before = 15
 
 [market]
