@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 
 HERE = Path(__file__).parent
-METHOD = 3         # bump when the replay changes, so saved results are worked out again
+METHOD = 4         # bump when the replay changes, so saved results are worked out again
 LOGS = HERE / "logs"
 log = logging.getLogger("scanner")
 
@@ -103,7 +103,8 @@ def evaluate(v, cfg, fetch=None, holidays=()):
     return {"id": vid(v), "ticker": v["ticker"], "lane": v["lane"], "verdict": v["verdict"], "score": v.get("score"),
             "time": v["time"], "entry": entry, "stop": stop, "target": target,
             "outcome": outcome, "exit": px, "r": r, "method": METHOD,
-            "signal_id": v.get("signal_id"), "rule_version": v.get("rule_version")}
+            "signal_id": v.get("signal_id"), "rule_version": v.get("rule_version"),
+            "review_version": v.get("review_version") or v.get("commit")}
 
 
 def update(cfg, fetch=None, path=None, verdicts_path=None):
@@ -172,4 +173,9 @@ def text(s):
 if __name__ == "__main__":
     import scanner
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    print(text(summary(update(scanner.load_cfg()))))
+    results = update(scanner.load_cfg())
+    print(text(summary(results)))
+    versions = {r.get("review_version") or "older code" for r in results.values()}
+    for k in sorted(versions) if len(versions) > 1 else ():        # the review step changed: don't blend the results
+        print(f"\nReviewed by {k}\n" + text(summary({i: r for i, r in results.items()
+                                                    if (r.get("review_version") or "older code") == k})).rsplit("\n", 1)[0])

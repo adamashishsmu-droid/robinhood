@@ -17,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 import agents
+import lane2
 import live_grades as lg
 import research_store as store
 import scalp_backtest as sb
@@ -42,7 +43,9 @@ def rules_text_problems(text, cfg):
                 f"{s['min_score']}/10 to trade", f"after 1:00 CT {s['score_after']}/10",
                 f"need {s['strict_score']}/10 all day", *s["strict_tickers"],
                 f"lost ${s['daily_loss_limit']:g}"],
-            2: [f"daily ADX at least {c['min_adx']:g}", f"about ${c['max_risk']:g} risk", f"{c['time_stop_days']}-day time stop"],
+            2: [f"RSI {c['rsi_low']}-{c['rsi_high']}", f"within {c['support_atr']:g} ATR of support", f"{c['max_run']} or more higher closes",
+                f"in the last {c['offering_days']} trading days", f"stop {c['stop_atr']:g} daily ATR below", f"target {c['target_r']:g}x the risk",
+                *lane2.SALE, f"daily ADX at least {c['min_adx']:g}", f"about ${c['max_risk']:g} risk", f"{c['time_stop_days']}-day time stop"],
             4: [f"within {p['near_sma20_pct']:g}% of the 20 SMA", f"ADX at least {p['min_adx']:g}",
                 f"RSI {p['rsi_low']}-{p['rsi_high']}", f"at least {p['min_r_to_t1']:g}R to the first target",
                 f"{p['stop_atr_min']:g}-{p['stop_atr_max']:g} ATR", f"VIX below {p['vix_max']:g}",
@@ -204,13 +207,38 @@ def check_backtest(cfg):
     return "the Dec 22 scalp test reproduces: 1,090 trades at +0.058R after 1c"
 
 
+def settings_problems(cfg):
+    """Mistakes in config.toml that would only show up in the middle of a trading day."""
+    out, sched = [], cfg["schedule"]
+    for what, days, form in (("release", cfg["calendar"]["events"], "%Y-%m-%d %H:%M"), ("closed day", sched["closed_days"], "%Y-%m-%d"),
+                             ("half day", [f"{d} {t}" for d, t in sched["early_close"].items()], "%Y-%m-%d %H:%M")):
+        for x in days:
+            try:
+                dt.datetime.strptime(x, form)
+            except (TypeError, ValueError):
+                out.append(f"{what} {x!r} can't be read")
+    for lane in ("scalp", "pullback", "catalyst"):
+        out += [f"[{lane}] {k} must be above 0" for k in ("max_risk", "max_position") if not cfg[lane].get(k, 0) > 0]
+    names = cfg["tickers"]["bull"] + cfg["tickers"]["inverse"]
+    out += [f"{t} is listed twice" for t in sorted({t for t in names if names.count(t) > 1})]
+    return out + [f"[news] underlying has no entry for {t}" for t in names if t not in cfg["news"]["underlying"]]
+
+
+def check_settings(cfg):
+    bad = settings_problems(cfg)
+    assert not bad, "; ".join(bad)
+    broken = dict(cfg, calendar=dict(cfg["calendar"], events=["2027-13-01 07:30"]))
+    assert settings_problems(broken), "a planted bad date wasn't caught"
+    return "dates, limits and tickers in config.toml can be read"
+
+
 def check_trial(cfg):
     bad = trial.frozen_problem(cfg, trial.terms())
     assert not bad, bad
     return f"scalp rules are still {trial.terms()['scalp_version']}"
 
 
-CHECKS = (check_tests, check_rules_text, check_path, check_faults, check_same_grade, check_backtest, check_trial)
+CHECKS = (check_tests, check_settings, check_rules_text, check_path, check_faults, check_same_grade, check_backtest, check_trial)
 
 
 def main():

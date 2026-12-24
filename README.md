@@ -204,8 +204,7 @@ push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). R
 | Agent | Job | When |
 |---|---|---|
 | Scanner (Python) | flags possible setups | every 5 min |
-| Grader (Python) | scalps and pullbacks: an agent fetches Robinhood bars and quotes, Python does every check, score and stop | each alert |
-| Verifier | lane 2 only: a model judges the checks, Python adds up the score | morning ideas |
+| Grader (Python) | every reviewed lane: an agent fetches Robinhood bars and quotes, Python does every check, score and stop. Lane 2 also reads the SEC's filing list | each alert |
 | News & catalyst | Yahoo headlines (fetched by Python), earnings dates, web search | each alert |
 | Risk manager (Python) | shares, $ risk, caps, same-stock rule | each alert |
 | Orchestrator | GO or NO; code overrules any GO that breaks a hard rule | each alert |
@@ -273,7 +272,7 @@ if you don't place a stop. Without a recent GO it's logged as your own idea. Clo
 against the ask and whether they were held overnight.
 
 `python3 desk_stats.py 20` shows where setups dropped out over the last 20 days (not reviewed, NO and why, GO,
-bought) and how long reviews take.
+bought), how long reviews take, and which version of the review code judged them.
 
 ## When something fails
 

@@ -51,13 +51,8 @@ def graded(musts=True, score=8, **extra):
         checks=[{"name": "Pullback depth", "kind": "GRADE", "value": "51%", "pass": False}], summary="ok", **extra)
 
 
-def fake_runner(verdict="GO", musts=True, score=8):
+def fake_runner(verdict="GO", score=8):
     def run(prompt, tools, model, timeout, builtin=""):
-        if "Re-grade" in prompt:
-            misses = [{"name": n, "kind": "GRADE", "value": "", "pass": i >= 10 - score}
-                      for i, n in enumerate(("RSI", "Support", "OBV", "Strength", "Market"))]
-            return {"price": 111.43, "score": 10, "musts_pass": True, "entry": 111.47, "stop": 106.33, "target": 121.30,
-                    "checks": [{"name": n, "kind": "MUST", "value": "25", "pass": musts} for n in ("ADX", "SMA")] + misses, "summary": "ok"}
         if "News and catalyst" in prompt:
             assert "WebSearch" in tools and builtin == "WebSearch"
             return {"catalyst": "Investor day" if "(catalyst lane)" in prompt else None, "earnings_date": "2027-01-26",
@@ -144,21 +139,6 @@ def test_scalp_reviews_are_paced_across_the_day(tmp_path):
     assert agents.budget(cfg, open_ + (close - open_) / 2, win)["scalp"] == 7   # half way: 2 + floor(10*0.5)
 def test_parse_json_from_chatty_reply():
     assert agents.parse_json('Here you go:\n{"verdict": "NO", "score": 6}') == {"verdict": "NO", "score": 6}
-
-
-def test_verifier_retries_once_without_data(tmp_path, monkeypatch):
-    monkeypatch.setattr(agents, "LOGS", tmp_path)
-    calls = {"v": 0}
-    good = fake_runner()
-
-    def run(prompt, tools, model, timeout, builtin=""):
-        if "Re-grade" in prompt:
-            calls["v"] += 1
-            if calls["v"] == 1:
-                return {"score": 0, "musts_pass": False, "checks": []}
-        return good(prompt, tools, model, timeout, builtin)
-    v = agents.review(CFG, "UPS", "catalyst", "", NOW, runner=run, book=EMPTY)
-    assert calls["v"] == 2 and v["verdict"] == "GO"
 
 
 # ---------- hand-off from the scanner: repeats, quiet NOs, daily limit ----------
@@ -337,7 +317,8 @@ def test_named_rule_break_keeps_no(tmp_path, monkeypatch):
         return out
     assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=run, book=EMPTY, grader=graded())["verdict"] == "NO"
     # lane 2 catalyst stays a judgment call: no automatic GO
-    assert agents.review(CFG, "UPS", "catalyst", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY)["verdict"] == "NO"
+    assert agents.review(CFG, "UPS", "catalyst", "", NOW, runner=fake_runner("NO", score=8), book=EMPTY,
+                         grader=lambda *a: dict(graded()(*a), checks=[{"name": n, "pass": True} for n in agents.lane2.CHECKS]))["verdict"] == "NO"
     # a 7 is never turned into a GO
     assert agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO"), book=EMPTY, grader=graded(score=7))["verdict"] == "NO"
 

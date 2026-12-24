@@ -43,9 +43,9 @@ def review(final=None, news=NEWS, lane="scalp", ticker="TQQQ", now=NOW, grade=GR
             if isinstance(news, Exception):
                 raise news
             return copy.deepcopy(news)
-        return verifier if "Re-grade" in prompt else final if final is not None else {"verdict": "GO"}
+        return final if final is not None else {"verdict": "GO"}
     return agents.review(cfg, ticker, lane, "", now, runner=run, book=book,
-                         grader=(lambda *a: dict(grade)) if lane != "catalyst" else None)
+                         grader=lambda *a: dict(grade if lane != "catalyst" else verifier))
 
 
 # ---------- verdicts fail closed ----------
@@ -155,7 +155,7 @@ def test_retry_does_not_inherit_the_first_attempts_news(monkeypatch):
 
 
 def lane2(ok=True, only=None, **k):
-    checks = [{"name": n, "pass": ok} for n in only or agents.LANE2]
+    checks = [{"name": n, "pass": ok} for n in only or agents.lane2.CHECKS]
     return dict(price=100, entry=100, stop=95, target=115, checks=checks, **k)
 
 
@@ -477,6 +477,7 @@ def test_desk_stats_count_where_setups_drop_out(tmp_path):
     t = desk_stats.report(NOW.date(), tmp_path)
     assert "under the review bar: 2" in t and "NO, a MUST failed: 1" in t and "NO, a hard limit or the news: 1" in t
     assert "GO: 2, delivered to the phone with a ticket: 1" in t and "final answer: typical 60s" in t
+    assert "judged by older code: 2 GO, 2 NO" in t
     assert "Reviewed: 0" in desk_stats.report(NOW.date() + dt.timedelta(days=1), tmp_path)
 
 

@@ -267,6 +267,7 @@ def agent_reviews_html(cfg, today, now=None):
         for label, key in (("Catalyst", "catalyst"), ("Earnings", "earnings_date"), ("News", "summary")):
             if n.get(key):
                 extra.append(f"<b>{label}:</b> {e(str(n[key]))}")
+        extra += [f"<b>Note:</b> {e(str(x))}" for x in v.get("verifier", {}).get("notes", [])]
         extra += [f"<b>Flag:</b> {e(str(f))}" for f in v.get("problems", []) + n.get("red_flags", [])]
         cards.append(f"""<details class='alert k-{'go' if go else 'no'}'><summary>
   <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'TEST ONLY' if test else 'NO'}</span>

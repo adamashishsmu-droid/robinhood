@@ -27,7 +27,7 @@ no_entries_first_minutes = 15    # no tickets before 8:45
 flat_minutes_before_close = 35   # 15:00 - 35 min = flat by 2:25
 last_entry_minutes_before_close = 50   # no new tickets after 2:10
 scan_every_minutes = 5
-closed_days = ["2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26",
+closed_days = ["2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26",
                "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"]
 [schedule.early_close]           # date = close time CT
 "2026-11-27" = "12:00"           # past, but the backtest needs it
@@ -123,13 +123,22 @@ min_score = 8
 time_stop_days = 15              # trading days
 scan_times = ["08:50", "10:00", "11:30", "13:30"]
 
-[catalyst]                       # lane 2 (technicals only; the catalyst needs judgment)
+[catalyst]                       # lane 2 (Python grades the chart; the catalyst needs judgment)
 min_adx = 20.0
 max_risk = 300.0
 max_position = 10000.0
 earnings_buffer_days = 7
 max_names = 8
 time_stop_days = 7
+entry_cushion = 0.05
+stop_atr = 1.0                   # stop this many daily ATRs under the entry
+target_r = 2.0                   # target this many times the risk
+rsi_low = 50
+rsi_high = 70
+support_atr = 1.0                # entry no more than this many ATRs above support
+max_run = 3                      # this many higher closes in a row is a run
+offering_days = 3                # a share-sale prospectus filed within this many trading days is a NO
+stale_quote_pct = 0.5            # ask further than this % from the last trade: old price or wide spread, no grade
 
 [earnings]                       # lane 3 (list only)
 days_ahead = 7

@@ -481,7 +481,8 @@ class Scanner:
                 continue
             verdicts.append(v)
             title, body = agents.format_verdict(v, self.cfg)
-            lines.append(title + "\n  " + (v.get("reason") or "")[:200])
+            lines.append(title + "\n  " + (v.get("reason") or "")[:200] +
+                         "".join(f"\n  Note: {x}" for x in v["verifier"].get("notes", [])[:3]))
         pos.add_checked([v["ticker"] for v in verdicts], 0, now.date())
         gos = [v for v in verdicts if v["verdict"] == "GO" and not agents.go_off(self.cfg)]
         title = (f"Morning ideas: {len(gos)} GO" if gos else "Morning ideas: no GO") + \

@@ -30,11 +30,12 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - MUST: above the 20 and 50 daily SMA, with the 20 above the 50.
 - MUST: daily ADX at least 20.
 - GRADE: RSI 50-70.
-- GRADE: entry within 1 ATR of support, not after a 3+ day run.
+- MUST: no share-sale prospectus (SEC form 424B1, 424B4, 424B5 or 424B7) filed in the last 3 trading days, and the filing list was read. The form can't tell shares from bonds, so a bond sale is a NO too.
+- GRADE: entry within 1 ATR of support, not after 3 or more higher closes in a row. Support is the nearest of the 20 SMA, the 50 SMA and the swing lows of the last 20 days.
 - GRADE: OBV rising over 10 days.
 - GRADE: neutral-to-positive news.
 - GRADE: stronger than QQQ over 5 and 20 days.
-- Trade: about $300 risk, stop about 1 daily ATR, GTC OCO, 7-day time stop.
+- Trade: about $300 risk, stop 1 daily ATR below the entry, target 2x the risk, GTC OCO, 7-day time stop.
 
 ## Lane 3: Earnings swing (held through a report)
 - MUST: implied move from the at-the-money straddle; size so a gap of 1.5x that move is about $300.

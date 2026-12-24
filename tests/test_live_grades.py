@@ -103,13 +103,13 @@ def test_plan_asks_for_enough_bars_across_a_holiday():
     assert start["SPY"] == "2026-12-24T14:30:00Z"
 
 
-def test_model_graded_lane_score_is_added_up():
+def test_lane_2_score_is_added_up():
     news, day = {"catalyst": "Investor day", "earnings_date": "2027-01-26", "sentiment": "neutral"}, dt.date(2026, 12, 22)
     row = lambda name, ok: {"name": name, "kind": "x", "pass": ok}
-    good = [row(n, True) for n in agents.LANE2]
-    up = lambda checks, **k: agents.add_up({"score": 3, "checks": checks}, dict(news, **k), day, CFG)
+    good = [row(n, True) for n in agents.lane2.CHECKS]
+    up = lambda checks, **k: agents.add_up({"checks": checks}, dict(news, **k), day, CFG)
     v = up(good)
-    assert (v["score"], v["musts_pass"], v["model_score"]) == (10, True, 3)
+    assert (v["score"], v["musts_pass"]) == (10, True)
     assert up([row("RSI(14) 50-70", False)] + [c for c in good if c["name"] != "RSI"])["score"] == 9
     assert up(good[:-2])["score"] == 8                                   # a check left out is failed
     assert up(good[1:])["musts_pass"] is False and up([])["musts_pass"] is False

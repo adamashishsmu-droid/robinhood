@@ -20,9 +20,20 @@ log = logging.getLogger("scanner")
 # what decides a grade in each lane: these files plus these config sections
 CODE = {"scalp": ("rules.py", "indicators.py", "live_grades.py"),
         "pullback": ("swing.py", "indicators.py", "live_grades.py"),
-        "catalyst": ("swing.py", "indicators.py", "RULES.md")}
+        "catalyst": ("lane2.py", "swing.py", "indicators.py", "live_grades.py", "RULES.md")}
 SECTIONS = {"scalp": ("scalp", "market", "tickers"), "pullback": ("pullback", "market"),
             "catalyst": ("catalyst", "market")}
+
+
+# What turns a grade into a GO or a NO. The scalp trial doesn't freeze these files, so each verdict says which
+# version judged it. Read when the program starts: files edited later aren't what is running.
+REVIEW = b"".join((HERE / f).read_bytes() for f in ("agents.py", "data_checks.py", "data.py", "positions.py"))
+
+
+def review_version(cfg):
+    """Short fingerprint of the review step: the code above, entry times, news settings and the models used."""
+    part = {s: cfg.get(s) for s in ("schedule", "news", "agents")}
+    return "review-" + hashlib.sha256(REVIEW + json.dumps(part, sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
 def rule_version(cfg, lane):

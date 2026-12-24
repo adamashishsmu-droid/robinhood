@@ -5,7 +5,9 @@ rate-limit heavy use. Quotes (bid/ask) are only fetched for tickers that already
 pass the chart checks, to keep requests low.
 """
 import datetime as dt
+import json
 import logging
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
 from zoneinfo import ZoneInfo
 
@@ -91,15 +93,15 @@ def get_quote(ticker):
     return bid, ask, last
 
 
-def vix_change(now=None):
+def vix_change(now=None, today_from=dt.time(8, 45)):
     """(VIX level, % change vs prior close) or (None, None), also when there's no reading for today yet
-    in market hours: yesterday's change would hide today's spike."""
+    after `today_from`: yesterday's change would hide today's spike."""
     now = now or dt.datetime.now(CT)
     try:
         closes = get_bars(["^VIX"], interval="1d", period="5d")["^VIX"]["close"]
         if len(closes) < 2:
             return None, None
-        if now.weekday() < 5 and now.time() >= dt.time(8, 45) and closes.index[-1].date() < now.date():
+        if now.weekday() < 5 and now.time() >= today_from and closes.index[-1].date() < now.date():
             log.warning("VIX: the last reading is from %s", closes.index[-1].date())
             return None, None
         return float(closes.iloc[-1]), float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100
@@ -213,6 +215,25 @@ def headlines(tickers, now, days=3, limit=25, timeout=8):
         out["rows"] += [x[1] for x in kept]
     out["rows"].sort(key=lambda x: x["time"], reverse=True)
     return out if out["reached"] else None
+
+
+def _sec(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "scanner/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+
+
+def sec_filings(ticker, company, since):
+    """[(form, date filed)] on or after `since`, newest first, from the SEC. company is its SEC number (CIK).
+    Raises if the list can't be read or doesn't reach back that far, so "no filings" is never a guess."""
+    d = _sec(f"https://data.sec.gov/submissions/CIK{int(company):010d}.json")
+    if ticker.replace(".", "-") not in d["tickers"]:               # BRK.B is BRK-B there
+        raise ValueError(f"the SEC sent filings for {d['tickers']}, not {ticker}")
+    recent = d["filings"]["recent"]
+    rows = [(form, dt.date.fromisoformat(day)) for form, day in zip(recent["form"], recent["filingDate"], strict=True)]
+    if not rows or (d["filings"].get("files") and min(day for _, day in rows) > since):
+        raise ValueError(f"the SEC list for {ticker} is cut short")
+    return [(form, day) for form, day in rows if day >= since]
 
 
 SECTOR_ETF = {

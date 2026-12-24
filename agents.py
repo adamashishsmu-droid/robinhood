@@ -30,6 +30,7 @@ import threading
 import time
 from pathlib import Path
 
+import lane2
 import positions as pos
 import rules
 import signals
@@ -351,33 +352,6 @@ def risk_ticket(cfg, lane, entry, stop, target, book, ticker, risk_scale=1.0):
 
 
 # ---------- the agents ----------
-def lane_rules(lane):
-    key = {"scalp": "Lane 1", "catalyst": "Lane 2", "earnings": "Lane 3", "pullback": "Lane 4"}.get(lane, "")
-    text = (HERE / "RULES.md").read_text()
-    parts = re.split(r"\n(?=## )", text)
-    keep = [p for p in parts if p.startswith("## Market check") or p.startswith(f"## {key}")
-            or p.startswith("## Across all lanes")]
-    return "\n".join(keep)
-
-
-def verifier_prompt(ticker, lane, scanner_note, now):
-    tf = "5-minute bars for today's session" if lane == "scalp" else "daily bars (several months back)"
-    names = "\n".join(f'- "{n}" ({kind}): {what}' for n, (kind, what) in LANE2.items())
-    listed = (f"\nReturn exactly these checks, with these names, and nothing else. Another agent checks the catalyst, "
-              f"earnings date and news.\n{names}\n") if lane == "catalyst" else ""
-    return f"""Re-grade this possible {lane} setup on Robinhood data. Time now: {now:%Y-%m-%d %H:%M} CT.
-Ticker: {ticker}. The rules scanner (rough Yahoo data) said: {scanner_note}
-
-Rules (MUST = all must pass; GRADE = each miss costs ~1 point; score out of 10):
-{lane_rules(lane)}
-
-Fetch what you need with the Robinhood tools ({tf}; VWAP for scalps; SPY/QQQ and VIX for the market check).
-{listed}Propose entry (scalp: ask + 0.05; swing: price + 0.05), a stop that follows the rules, and a target.
-JSON: {{"price": number, "score": int, "musts_pass": bool,
- "checks": [{{"name": str, "kind": "MUST"|"GRADE", "value": str, "pass": bool}}],
- "entry": number, "stop": number, "target": number, "summary": "one sentence"}}"""
-
-
 def release_rule(cfg, now):
     """The desk's written release rule (RULES.md), with today's listed release times."""
     c = (cfg or {}).get("calendar", {})
@@ -411,7 +385,7 @@ def calendar_note(cfg, now):
             " Don't report the desk calendar as unread or unconfirmed.")
 
 
-def news_prompt(ticker, lane, now, cfg=None, heads=None):
+def news_prompt(ticker, lane, now, cfg=None, heads=None, note=""):
     need = ("Lane 2 REQUIRES a named catalyst within about a week (product, guidance, sector news, "
             "conference). Past news does not count. Leave catalyst null if there isn't one." if lane == "catalyst" else
             "Look for anything that makes this a bad trade right now: earnings soon, a halt, an offering, "
@@ -428,6 +402,7 @@ def news_prompt(ticker, lane, now, cfg=None, heads=None):
     return f"""News and catalyst check for {ticker} ({lane} lane). Time now: {now:%Y-%m-%d %H:%M} CT.
 {need}
 {calendar_note(cfg, now)}
+{f"Why the desk is looking at it (a lead to check, not proof): {note[:300]}" if note and lane == "catalyst" else ""}
 {feed}
 Also use the Robinhood earnings calendar and web search.
 JSON: {{"catalyst": str or null, "catalyst_date": str or null, "earnings_date": str or null,
@@ -438,6 +413,7 @@ halted now), "offering" (a share offering by {ticker} was announced in the last 
 above){', "earnings" (a report before the exit)' if lane != "scalp" else ""}. Use [] when none apply. Every other worry goes in red_flags."""
 
 
+REVIEWED = ("scalp", "pullback", "catalyst")
 NO_NEWS, BAD_NEWS = "news not checked: the news feed and web search both failed", "the news reply was incomplete"
 
 
@@ -474,6 +450,8 @@ def news_problems(news, lane, today, cfg):
 
 
 def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg=None):
+    if lane == "catalyst":                 # its notes are for the trader to read. Python's Offering check decides
+        verifier = {k: v for k, v in verifier.items() if k != "notes"}
     return f"""You are the orchestrator. Decide GO or NO for {ticker} ({lane}) at {now:%H:%M} CT.
 The desk's rule: every MUST passed + score >= {min_score} + no risk problems = GO. Follow it mechanically.
 NO only when a MUST failed, the score is below {min_score} (don't round a 7 up to an 8), the risk manager
@@ -493,27 +471,17 @@ JSON: {{"verdict": "GO"|"NO", "score": int, "rule_broken": "halt"|"offering"|"re
  "reason": "one or two short sentences a trader can act on"}}"""
 
 
-# What the lane 2 verifier must answer, by name. It has no news tools, so Python adds Catalyst, Earnings and News
-# from the news agent's reply. RULES.md has the full wording.
-LANE2 = {"SMA": ("MUST", "price above the 20 and 50 daily SMA, with the 20 above the 50"),
-         "ADX": ("MUST", "daily ADX at least 20"),
-         "Market": ("GRADE", "fails only if SPY and QQQ are both below VWAP and their 9 EMA"),
-         "RSI": ("GRADE", "RSI 50-70"),
-         "Support": ("GRADE", "entry within 1 ATR of support, not after a 3+ day run"),
-         "OBV": ("GRADE", "OBV rising over 10 days"),
-         "Strength": ("GRADE", "stronger than QQQ over 5 and 20 days")}
-
-
 def add_up(verifier, news, today, cfg):
-    """Lane 2's checks and score: 10 minus one per failed GRADE. Only a real true passes ("false" is text), a check
-    listed twice needs both to pass, and one left out is failed. The model's own score is kept, never used."""
-    verifier = verifier if isinstance(verifier, dict) else {}
+    """Lane 2's Python checks plus Catalyst, Earnings and News from the news agent's reply. The score is 10 minus one
+    per failed GRADE. A check listed twice needs both to pass, and one left out is failed."""
+    if verifier.get("data_problem"):
+        return verifier
     found = {}
     for c in verifier.get("checks") or []:
         if isinstance(c, dict):
             found.setdefault(re.split(r"[^a-z0-9]", str(c.get("name")).strip().lower())[0], []).append(c)
     checks = []
-    for name, (kind, _) in LANE2.items():
+    for name, kind in lane2.CHECKS.items():
         rows = found.get(name.lower(), [])
         checks.append(dict(name=name, kind=kind, value=str(rows[0].get("value", "")) if rows else "not checked",
                            **{"pass": bool(rows) and all(c.get("pass") is True for c in rows)}))
@@ -522,28 +490,16 @@ def add_up(verifier, news, today, cfg):
     row("Catalyst", "MUST", news.get("catalyst") or "none found", _named_catalyst(news))
     row("Earnings", "MUST", said, days is not None and days > cfg["catalyst"]["earnings_buffer_days"])
     row("News", "GRADE", news.get("sentiment") or "unknown", news.get("sentiment") in ("positive", "neutral"))
-    out = dict(verifier, checks=checks, grader="model", model_score=verifier.get("score"),
-               score=10 - sum(c["kind"] == "GRADE" and not c["pass"] for c in checks),
-               musts_pass=all(c["pass"] for c in checks if c["kind"] == "MUST"))
-    out.pop("risk_scale", None)                                  # sizing is Python's job
-    return out
-
-
-def model_grade(cfg, ticker, lane, scanner_note, now, runner):
-    a = cfg.get("agents", {})
-    ask = lambda: runner(verifier_prompt(ticker, lane, scanner_note, now), MARKET_READ,
-                         a.get("model", "sonnet"), a.get("timeout_seconds", 240))
-    v = ask()
-    if not v.get("price"):                 # data hiccup: one retry before grading on nothing
-        log.info("verifier got no data for %s, retrying once", ticker)
-        v = ask()
-    return v
+    return dict(verifier, checks=checks, score=10 - sum(c["kind"] == "GRADE" and not c["pass"] for c in checks),
+                musts_pass=all(c["pass"] for c in checks if c["kind"] == "MUST"))
 
 
 def python_grade(cfg, ticker, lane, now):
     """live_grades.grade, with the replies checked before they're graded and no grade without a VIX reading."""
     import data_checks
     import live_grades
+    if lane == "catalyst":
+        return lane2.grade(cfg, ticker, now)
     if lane == "scalp" and ticker not in cfg["tickers"]["bull"] + cfg["tickers"]["inverse"]:
         return data_checks.not_graded(f"{ticker} isn't on the scalp list in config.toml")
     v = live_grades.grade(cfg, ticker, lane, now, fetcher=data_checks.checked_fetch(ticker, lane))
@@ -571,11 +527,11 @@ def headlines(cfg, ticker, now):
         return None
 
 
-def news_check(cfg, ticker, lane, now, runner):
+def news_check(cfg, ticker, lane, now, runner, note=""):
     """The news agent's reply, with Yahoo's headlines in its prompt. The source is "news feed" only if Yahoo had
     news for this ticker itself: the index or stock behind an ETF isn't enough."""
     a, heads = cfg.get("agents", {}), headlines(cfg, ticker, now)
-    news = runner(news_prompt(ticker, lane, now, cfg, heads), NEWS_READ,
+    news = runner(news_prompt(ticker, lane, now, cfg, heads, note), NEWS_READ,
                   a.get("news_model", "haiku"), a.get("timeout_seconds", 240), "WebSearch")
     if isinstance(news, dict) and heads and ticker in heads["reached"]:
         news["news_source"] = "news feed"
@@ -585,17 +541,17 @@ def news_check(cfg, ticker, lane, now, runner):
 def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None,
            signal_id=None, source="manual", grader=None):
     """Full team review. Returns a dict with verdict, score, reason, ticket, details.
-    Scalps and pullbacks are graded in Python on Robinhood data (live_grades.py)."""
+    Every lane is graded in Python on Robinhood data (live_grades.py, lane2.py). Lane 3 is a list, so it has no review."""
+    if lane not in REVIEWED:
+        raise ValueError(f"no review for the {lane} lane: use {', '.join(REVIEWED)}")
     a = cfg.get("agents", {})
     t0 = time.monotonic()
     clock = lambda: now + dt.timedelta(seconds=time.monotonic() - t0)       # the review takes a minute or more
     signal_id = signal_id or signals.new_id(ticker, lane, now)
-    if grader is None and lane in ("scalp", "pullback"):
-        grader = python_grade
+    grader = grader or python_grade
     with cf.ThreadPoolExecutor(2) as ex:
-        fv = (ex.submit(grader, cfg, ticker, lane, now) if grader else
-              ex.submit(model_grade, cfg, ticker, lane, scanner_note, now, runner))
-        fn = ex.submit(news_check, cfg, ticker, lane, now, runner)
+        fv = ex.submit(grader, cfg, ticker, lane, now)
+        fn = ex.submit(news_check, cfg, ticker, lane, now, runner, scanner_note)
         verifier = fv.result()
         try:
             news = fn.result()
@@ -603,7 +559,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
             news = {"summary": f"news check failed: {e}", "red_flags": ["news check failed"], "news_source": "none"}
     news = news if isinstance(news, dict) else {"summary": "unreadable news reply", "news_source": "none"}
     news["red_flags"] = [str(x) for x in news.get("red_flags") or []]
-    if not grader:
+    if lane == "catalyst":
         verifier = add_up(verifier, news, now.date(), cfg)
     graded_at = clock()
 
@@ -647,7 +603,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, unlucky=unlucky, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, rule_broken=final.get("rule_broken"), verifier=verifier, news=news, time=now.isoformat(),
                scanner_score=scanner_score, signal_id=signal_id, source=source,
-               rule_version=signals.rule_version(cfg, lane), commit=signals.commit(), review_id=signals.new_id(ticker, lane, now),
+               rule_version=signals.rule_version(cfg, lane), review_version=signals.review_version(cfg), commit=signals.commit(), review_id=signals.new_id(ticker, lane, now),
                graded_at=graded_at.isoformat(), sent_at=dt.datetime.now(now.tzinfo).isoformat())
     try:
         LOGS.mkdir(exist_ok=True)
@@ -790,9 +746,11 @@ def main():
     cfg = scanner.load_cfg()
     now = dt.datetime.now(scanner.CT)
     import alerts
+    asked = args.grade or args.review
+    if asked and asked[1].lower() not in REVIEWED:
+        ap.error(f"the lane must be one of: {', '.join(REVIEWED)} (lane 3 is a list, with no GO or NO)")
     if args.grade:
-        grade = python_grade if args.grade[1].lower() in ("scalp", "pullback") else ap.error("--grade is for scalp or pullback")
-        return print(json.dumps(grade(cfg, args.grade[0].upper(), args.grade[1].lower(), now), indent=1, default=str))
+        return print(json.dumps(python_grade(cfg, args.grade[0].upper(), args.grade[1].lower(), now), indent=1, default=str))
     if args.review:
         v = review(cfg, args.review[0].upper(), args.review[1].lower(), "manual review", now)
         title, body = format_verdict(v, cfg)

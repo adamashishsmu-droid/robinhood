@@ -40,6 +40,15 @@ def spread_of(secs):
     return f"typical {statistics.median(secs):.0f}s, slowest 5% over {p95:.0f}s ({len(secs)} reviews)"
 
 
+def by_version(rows):
+    """{review code: Counter of GO and NO}. Before Dec 28, 2026 only the commit was saved."""
+    out = {}
+    for v in rows:
+        k = v.get("review_version") or (f"commit {v['commit']}" if v.get("commit") else "older code")
+        out.setdefault(k, collections.Counter())[v.get("verdict")] += 1
+    return out
+
+
 def report(since, logs=None, trades=()):
     logs = logs or agents.LOGS
     day = lambda r, k="time": str(r.get(k, ""))[:10] >= since.isoformat()
@@ -60,6 +69,7 @@ def report(since, logs=None, trades=()):
     out += [f"Reviewed: {len(reviews)} ({sum(v.get('source') == 'phone' for v in reviews)} from the phone)"]
     out += [f"  NO, {k}: {n}" for k, n in nos.most_common()]
     out += [f"  GO: {len(gos)}, delivered to the phone with a ticket: {sum(v.get('review_id') in sent for v in gos)}",
+            *[f"  judged by {k}: {n['GO']} GO, {n['NO']} NO" for k, n in by_version(reviews).items()],
             f"Bought from a GO: {len(linked)}",
             f"Time to grade and check the news: {spread_of(seconds([v for v in reviews if v.get('graded_at')], 'graded_at'))}",
             f"Time to the final answer: {spread_of(seconds([v for v in reviews if v.get('graded_at')], 'sent_at'))}"]
