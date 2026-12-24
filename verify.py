@@ -40,13 +40,17 @@ def rules_text_problems(text, cfg):
                 f"no more than {s['max_target_atr']:g} ATR away", f"risk up to ${s['max_risk']:g}",
                 f"target +{s['target_pct']:g}%", f"ask + {s['entry_cushion'] * 100:.0f} cents",
                 f"{s['min_score']}/10 to trade", f"after 1:00 CT {s['score_after']}/10",
-                f"need {s['strict_score']}/10 all day", *s["strict_tickers"]],
+                f"need {s['strict_score']}/10 all day", *s["strict_tickers"],
+                f"lost ${s['daily_loss_limit']:g}"],
             2: [f"daily ADX at least {c['min_adx']:g}", f"about ${c['max_risk']:g} risk", f"{c['time_stop_days']}-day time stop"],
             4: [f"within {p['near_sma20_pct']:g}% of the 20 SMA", f"ADX at least {p['min_adx']:g}",
                 f"RSI {p['rsi_low']}-{p['rsi_high']}", f"at least {p['min_r_to_t1']:g}R to the first target",
                 f"{p['stop_atr_min']:g}-{p['stop_atr_max']:g} ATR", f"VIX below {p['vix_max']:g}",
                 f"${p['max_risk']:g} risk", f"{p['time_stop_days']}-trading-day time stop"]}
-    return [f"lane {n}: {w!r} not found" for n, words in want.items() for w in words if w not in lane(n)]
+    bad = [f"lane {n}: {w!r} not found" for n, words in want.items() for w in words if w not in lane(n)]
+    everywhere = [f"no more than ${p['combined_risk_cap']:g} open risk", f"VIX up more than {cfg['market']['vix_spike_pct']:g}%",
+                  f"in the {cfg['calendar']['quiet_minutes_before']} min before a scheduled release"]
+    return bad + [f"{w!r} not found" for w in everywhere if w not in text]
 
 
 # ---------- a saved day, replayed as Robinhood would send it ----------
@@ -95,22 +99,26 @@ def same_grade(bars, cfg, tickers, bars_each=12):
 
 def fake_team(prompt, tools, model, timeout, builtin=""):
     if "News and catalyst" in prompt:
-        return {"red_flags": [], "news_source": "none", "summary": "verify"}
+        return {"red_flags": [], "blocks": [], "news_source": "web search only", "summary": "verify"}
     return {"verdict": "GO", "score": 10, "reason": "verify"}
 
 
 def full_path(cfg, texts, ticker, now, change=lambda t: t):
     """Raw replies -> grade -> risk -> verdict -> push text, with nothing sent or saved in logs/."""
     import data
-    keep = agents.LOGS, data.vix_change
+    import data_checks
+    keep = agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop
+    cfg = dict(cfg, alerts=dict(cfg["alerts"], go_pushes=True))
     with tempfile.TemporaryDirectory() as tmp:
         agents.LOGS, data.vix_change = Path(tmp), lambda: (16.0, 0.0)
+        agents.lost_today, trial.live_stop = lambda day: 0.0, lambda: ""
         try:
-            grader = lambda c, t, lane, n: lg.grade(c, t, lane, n, fetcher=lambda calls, _: change(texts), clock=lambda: now)
+            grader = lambda c, t, lane, n: lg.grade(c, t, lane, n, clock=lambda: now, fetcher=data_checks.checked_fetch(
+                t, lane, lambda calls, _: change(texts), lambda: now))
             v = agents.review(cfg, ticker, "scalp", "verify", now, runner=fake_team, book=EMPTY_BOOK, grader=grader)
             return v, *agents.format_verdict(v, cfg, "2:25")
         finally:
-            agents.LOGS, data.vix_change = keep
+            agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop = keep
 
 
 def a_trend(cfg, end):
@@ -152,7 +160,8 @@ def check_path(cfg):
     v, title, _ = full_path(cfg, texts, "TQQQ", now)
     k = v["ticket"]
     assert v["verdict"] == "GO" and title.startswith("GO: TQQQ scalp"), f"a clean setup gave: {title}"
-    assert "(news not checked)" in title, "the news gap isn't in the title"
+    off_title, off_body = agents.format_verdict(v, dict(cfg, alerts=dict(cfg["alerts"], go_pushes=False)))
+    assert off_title.startswith("Test only") and "OCO" not in off_body, "a ticket got through with GO alerts off"
     assert k["risk"] <= cfg["scalp"]["max_risk"] and k["cost"] <= cfg["scalp"]["max_position"], k
     assert k["target"] == round(k["entry"] * (1 + cfg["scalp"]["target_pct"] / 100), 2), k
     return f"raw data to push: {title}"

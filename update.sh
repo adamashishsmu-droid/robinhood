@@ -1,22 +1,42 @@
 #!/bin/bash
-# Get the latest scanner from GitHub, run the tests, and restart what's running.
+# Get the latest scanner from GitHub, test it in a temporary folder, then switch to it and restart
+# what's running. If a test fails, nothing here changes.
 #   bash update.sh
 main() {
   set -euo pipefail
-  local DIR TMP U
+  local NEW U PY
   DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
   cd "$DIR"
+  WORK="$(mktemp -d)"
+  trap 'cd "$DIR"; git worktree remove --force "$WORK/new" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+  NEW="$WORK/new"
   if [ -d .git ]; then
-    # connected to GitHub: pull, never overwrite local changes
-    git pull --ff-only origin scalp-scanner
+    git fetch -q origin scalp-scanner
+    git worktree add -q --detach "$NEW" FETCH_HEAD
   else
-    TMP="$(mktemp -d)"
-    curl -fsSL -o "$TMP/s.zip" https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner
-    unzip -oq "$TMP/s.zip" -d "$TMP"
-    cp -R "$TMP/robinhood-scalp-scanner/." "$DIR/"
-    rm -rf "$TMP"
+    curl -fsSL -o "$WORK/s.zip" https://codeload.github.com/adamashishsmu-droid/robinhood/zip/refs/heads/scalp-scanner
+    unzip -oq "$WORK/s.zip" -d "$WORK"
+    mv "$WORK/robinhood-scalp-scanner" "$NEW"
   fi
-  python3 -m pytest -q
+  PY=python3
+  if ! cmp -s requirements.txt "$NEW/requirements.txt"; then
+    echo "The new version needs other package versions. Trying them in the temporary folder first."
+    python3 -m venv --system-site-packages "$WORK/venv"
+    PY="$WORK/venv/bin/python3"
+    "$PY" -m pip install -q -r "$NEW/requirements.txt"
+  fi
+  echo "Testing the new version..."
+  (cd "$NEW" && "$PY" -m pytest -q -p no:cacheprovider) || { echo "Not updated: the new version fails its tests."; exit 1; }
+  if [ -d .git ]; then
+    git merge --ff-only FETCH_HEAD        # stops if it would overwrite your own changes
+  else
+    cp -R "$NEW/." "$DIR/"
+  fi
+  if [ "$PY" != python3 ]; then
+    python3 -m pip install -q -r requirements.txt || {
+      echo "The code is updated, but its packages aren't. Run this before the next 8:25 start:"
+      echo "  python3 -m pip install -r $DIR/requirements.txt"; exit 1; }
+  fi
   U="gui/$(id -u)"
   if launchctl print "$U/com.tradingdesk.dashboard" >/dev/null 2>&1; then
     launchctl kickstart -k "$U/com.tradingdesk.dashboard" && echo "Dashboard restarted on the new version."

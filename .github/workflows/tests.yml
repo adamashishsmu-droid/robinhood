@@ -1,0 +1,18 @@
+# Runs the tests and the end-to-end check on every push. Checks that need saved bars say SKIP here.
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: America/Chicago          # the desk runs on Central time
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - run: python -m pip install -r requirements.txt
+      - run: python verify.py

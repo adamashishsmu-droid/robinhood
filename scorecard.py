@@ -2,7 +2,7 @@
 
 Each verdict is replayed with the agents' own entry / stop / target:
   scalps  the same way as scalp_backtest.py: the next 5-minute bar must reach the ticket price or
-          it counts as "no fill", then stop, target or out at the flat time (2:25 CT)
+          it counts as "no fill" ("no data" if the bars are missing), then stop, target or out at the flat time (2:25 CT)
   swings  on daily bars until the time stop (15 trading days pullback, 7 catalyst)
 A bar that touches both the stop and the target counts as the stop (conservative). Swing fills
 are assumed at the entry price. Swing results stay "open" until they finish, and are re-checked
@@ -13,10 +13,11 @@ each evening.
 import datetime as dt
 import json
 import logging
+import os
 from pathlib import Path
 
 HERE = Path(__file__).parent
-METHOD = 2         # bump when the replay changes, so saved results are worked out again
+METHOD = 3         # bump when the replay changes, so saved results are worked out again
 LOGS = HERE / "logs"
 log = logging.getLogger("scanner")
 
@@ -83,8 +84,13 @@ def evaluate(v, cfg, fetch=None, holidays=()):
         else:
             last = w["flat"] - dt.timedelta(minutes=5)              # the bar that ends at the flat time
             day = day[day.index <= last]
-            p = scalp_backtest.play(day, entry, stop, target, (last.hour, last.minute))
-            res = (("no fill", None, None) if p is None else
+            five = dt.timedelta(minutes=5)
+            first = max(0, (sent - w["open"]) // five + 1)                # the first bar that starts after it was sent
+            slots = max(0, (last - w["open"]) // five - first + 1)
+            on_time = len(day) and day.index[0] == w["open"] + first * five
+            p = scalp_backtest.play(day, entry, stop, target, (last.hour, last.minute)) if on_time else None
+            res = (("no data", None, None) if len(day) < 0.75 * slots else
+                   ("no fill", None, None) if p is None else
                    ("time" if p[1] == "flat" else p[1], None, round(p[0], 2)))
     else:
         bars = fetch(v["ticker"], "1d", "6mo")
@@ -117,7 +123,7 @@ def update(cfg, fetch=None, path=None, verdicts_path=None):
         except ValueError:
             continue
         key = vid(v)
-        if key in results and results[key]["outcome"] != "open" \
+        if key in results and results[key]["outcome"] not in ("open", "no data") \
                 and results[key].get("method") == METHOD:
             continue
         try:
@@ -128,7 +134,9 @@ def update(cfg, fetch=None, path=None, verdicts_path=None):
         if r:
             results[key] = r
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(results, indent=1))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(results, indent=1))
+    os.replace(tmp, path)
     return results
 
 
@@ -136,11 +144,12 @@ def summary(results):
     """Counts and average R for GOs, and what the NOs would have done."""
     out = {}
     for verdict in ("GO", "NO"):
-        done = [r for r in results.values() if r["verdict"] == verdict and r["outcome"] not in ("open", "no fill")]
+        done = [r for r in results.values() if r["verdict"] == verdict and r["outcome"] not in ("open", "no fill", "no data")]
         rs = [r["r"] for r in done if r["r"] is not None]
         out[verdict] = {
             "n": len(done), "open": sum(1 for r in results.values() if r["verdict"] == verdict and r["outcome"] == "open"),
             "no_fill": sum(1 for r in results.values() if r["verdict"] == verdict and r["outcome"] == "no fill"),
+            "no_data": sum(1 for r in results.values() if r["verdict"] == verdict and r["outcome"] == "no data"),
             "target": sum(r["outcome"] == "target" for r in done), "stop": sum(r["outcome"] == "stop" for r in done),
             "time": sum(r["outcome"] == "time" for r in done),
             "wins": sum(1 for x in rs if x > 0), "avg_r": round(sum(rs) / len(rs), 2) if rs else None,
@@ -150,11 +159,13 @@ def summary(results):
 
 def text(s):
     g, n = s["GO"], s["NO"]
+    lost = f" · {g['no_data'] + n['no_data']} calls couldn't be checked (bars missing)" if g["no_data"] + n["no_data"] else ""
     lines = [f"GO calls: {g['n']} finished ({g['open']} open) · target {g['target']} · stop {g['stop']} · "
              f"time exit {g['time']} · no fill {g['no_fill']} · avg {g['avg_r'] if g['avg_r'] is not None else '-'}R · total {g['total_r']:+}R",
              f"NO calls, if taken anyway: {n['n']} finished · target {n['target']} · stop {n['stop']} · "
              f"time exit {n['time']} · avg {n['avg_r'] if n['avg_r'] is not None else '-'}R",
-             "A good team has GOs with positive average R and NOs with negative average R."]
+             "Replayed on market data before costs, not your real trades. A good team has GOs with positive "
+             "average R and NOs with negative average R." + lost]
     return "\n".join(lines)
 
 

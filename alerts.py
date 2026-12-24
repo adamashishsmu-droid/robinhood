@@ -4,8 +4,10 @@ Every push is also saved to logs/alerts.jsonl so the dashboard can show today's 
 If [dashboard] url is set in local.toml, tapping a notification opens the dashboard.
 """
 import datetime as dt
+import hmac
 import json
 import logging
+import time
 import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -13,37 +15,41 @@ from zoneinfo import ZoneInfo
 log = logging.getLogger("scanner")
 CT = ZoneInfo("America/Chicago")
 HISTORY = Path(__file__).parent / "logs" / "alerts.jsonl"
+MISSED = "Alerts that didn't arrive"
 
 
-def dashboard_link(cfg, path=""):
-    """Full dashboard URL with the access key, or None when no dashboard is set up."""
+def dashboard_link(cfg):
+    """The dashboard's address, or None when it isn't set up. Never the key: pushes go through ntfy's servers.
+    The phone is already signed in, from the link that dashboard.py --link prints."""
     d = cfg.get("dashboard", {})
-    url, key = d.get("url", "").rstrip("/"), d.get("token", "")
-    if not url or not key:
-        return None
-    sep = "&" if "?" in path else "?"
-    return f"{url}{path}{sep}k={key}"
+    return (d.get("url", "").rstrip("/") or None) if d.get("token") else None
+
+
+def action_token(cfg, name, day):
+    """Lets one button do one thing on one day, so the button in a push doesn't carry the key."""
+    key = cfg.get("dashboard", {}).get("token", "")
+    return hmac.new(key.encode(), f"{name}:{day}".encode(), "sha256").hexdigest()[:32] if key else ""
 
 
 def _ascii(s):
     return s.encode("ascii", "replace").decode()
 
 
-def record(title, body, path=None):
+def record(title, body, path=None, sent=True):
     path = Path(path or HISTORY)
     try:
         path.parent.mkdir(exist_ok=True)
         with open(path, "a") as f:
             f.write(json.dumps({"time": dt.datetime.now(CT).isoformat(timespec="seconds"),
-                                "title": title, "body": body}) + "\n")
+                                "title": title, "body": body, **({} if sent else {"sent": False})}) + "\n")
     except OSError:
         log.warning("couldn't save alert history")
 
 
 def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_with_upwards_trend",
-         actions=None):
-    """actions: list of ntfy action strings, e.g. "http, Mark checked, <url>, method=POST, clear=true"."""
-    record(title, body)
+         actions=None, tries=3):
+    """Returns True only if ntfy accepted it; tries up to 3 times.
+    actions: list of ntfy action strings, e.g. "http, Mark checked, <url>, method=POST, clear=true"."""
     a = cfg["alerts"]
     url = f"{a['ntfy_server'].rstrip('/')}/{a['ntfy_topic']}"
     headers = {"Title": _ascii(title), "Priority": priority, "Tags": tags}
@@ -53,12 +59,32 @@ def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_
     if actions:
         headers["Actions"] = _ascii("; ".join(actions[:3]))
     req = urllib.request.Request(url, data=body.encode("utf-8"), method="POST", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            resp.read()
-        log.info("pushed: %s", title)
-    except Exception as e:
-        log.error("push failed (%s); alert was:\n%s\n%s", e, title, body)
+    for wait in (1, 3, None)[3 - tries:]:
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+            log.info("pushed: %s", title)
+            record(title, body)
+            return True
+        except Exception as e:
+            if wait is None:
+                log.error("push failed (%s); alert was:\n%s\n%s", e, title, body)
+            else:
+                time.sleep(wait)
+    if not title.startswith(MISSED):         # that one repeats until it gets through
+        record(title, body, sent=False)
+    return False
+
+
+def missed(path=None, today=None):
+    """Today's pushes that failed and haven't been reported yet, oldest first."""
+    out = []
+    for a in today_alerts(path, today)[::-1]:
+        if a["title"].startswith(MISSED):
+            out = []
+        elif a.get("sent") is False:
+            out.append(a)
+    return out
 
 
 def today_alerts(path=None, today=None):

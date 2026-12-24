@@ -5,7 +5,7 @@ Runs the LEDGER.md checks for all four lanes and pushes to your phone through nt
 
 **How you use it:** when the scanner flags a setup, the Claude agent team re-checks it on Robinhood's
 data and pushes **GO** with the exact Fidelity ticket, or a silent **NO** with the reason (see
-"Claude agent team" below). With the agents turned off, or if a review fails, you get a heads-up like
+"Claude agent team" below). While `go_pushes = false` in config.toml, a GO arrives as "Test only" with no ticket. With the agents turned off, or if a review fails, you get a heads-up like
 "Check with Claude: TQQQ scalp ~8/10" instead. That means a *possible* setup, not a buy: open the
 Claude chat and send "check TQQQ scalp".
 
@@ -20,7 +20,7 @@ Position monitor and evening alerts are price-based and can be acted on directly
 | 4. Pullback swing (info only) | Full checks on daily bars; the best one is listed on the dashboard, no push | 8:50, 10:00, 11:30, 1:30 |
 | 2. Catalyst swing | Technical MUSTs only. The candidate list goes to you (or Claude) to find the catalyst | 8:40 |
 | 3. Earnings swing | List of uptrending names with earnings within a week | 8:40 |
-| Position monitor | Near stop or target, +1R (move stop to breakeven), price watches | Every 5 min, 8:30–3:00 |
+| Position monitor (runs first) | Near stop or target, +1R (move stop to breakeven), price watches | Every 5 min, 8:30–3:00 |
 | Evening check | Close below 50 SMA (pullback exit), time stops, P&L summary, tomorrow's pullback watchlist | 3:10 |
 | Save price bars | Keeps the day's 5-minute bars for backtests | After the evening check |
 | Flatten reminder | "Flatten scalps by 2:25" | 2:20 |
@@ -48,8 +48,8 @@ printf '[alerts]\nntfy_topic = "YOUR-TOPIC"\n' > local.toml
 bash ~/scalp-scanner/update.sh
 ```
 
-It gets the latest version (`git pull` if the folder is a git checkout, a download if not), runs the
-tests, and restarts the scanner and dashboard if they're set up to auto-start.
+It gets the latest version from GitHub, runs its tests in a temporary folder, and only then switches to it and
+restarts the scanner and dashboard if they auto-start. If a test fails, your copy stays as it was.
 
 ## Daily use
 
@@ -89,6 +89,7 @@ The monitor only knows what you add. **Run --add after every fill and --close af
 python3 scanner.py --add TICKER LANE SHARES ENTRY STOP TARGET [OPENED-DATE]
 python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 2026-12-17
 python3 scanner.py --close MUU 21.48        # exit price, so the journal records P&L
+python3 scanner.py --close MUU 5.10 sure    # only when it says the price looks wrong but it's right
 python3 scanner.py --move-stop MUU 16.52    # after you replace the OCO on Fidelity
 python3 scanner.py --watch MU above 806 "MUU recovery level"
 python3 scanner.py --unwatch MU
@@ -109,7 +110,7 @@ Replies arrive as normal alerts. They only read data or log what you already did
 | `status` | Scanner health and agent reviews left |
 | `scan` | A fresh scalp scan |
 | `check TICKER [lane]` | Full agent review, up to 10 a day, separate from the scanner's reviews |
-| `bought TICKER PRICE [SHARES]` | Logs a fill, with stop, target and shares from today's GO ticket |
+| `bought TICKER PRICE [SHARES]` | Logs a fill, with stop, target and shares from a GO that reached your phone in the last 30 minutes (swings: today's GO, but send the shares) |
 | `sold TICKER PRICE` | Logs the exit with P&L |
 | `skip TICKER [DAYS]` | No new-setup alerts for it: rest of today for scalp ETFs, 7 days for other stocks, or DAYS. Takes up to 5 tickers |
 | `unskip TICKER` | Brings it back early |
@@ -176,9 +177,10 @@ skip / add / close. It never places orders. Your Mac must be on and awake for it
    ```
    Click **Allow** if macOS asks about incoming connections. It prints two links.
 3. Open the **phone link** in Safari on your iPhone, then Share → **Add to Home Screen**. It now
-   opens like an app. The link carries a private key: don't share it or put it in the chat.
+   opens like an app. The link carries a private key: don't share it or put it in the chat. If it gets out, run
+   `python3 dashboard.py --new-key`, restart the dashboard with the command it prints, and open the new link once.
 4. Tapping any ntfy notification now opens the dashboard, and the morning-list notification has
-   a **Mark all checked** button.
+   a **Mark all checked** button. The key isn't in the notification; the button works for that day only.
 
 If you install Tailscale after the dashboard, run `python3 dashboard.py --setup` and then
 `launchctl kickstart -k gui/$(id -u)/com.tradingdesk.dashboard`.
@@ -212,8 +214,12 @@ push says **GO** (with the exact Fidelity ticket) or **NO** (with the reason). R
 | Performance | short review of the day | after the evening check |
 
 Scalps are graded by the same function the backtest uses (`rules.grade`). If the data is missing or old,
-the answer is NO, never a guess. A GO says **(news not checked)** in its title when both the news feed and
-web search failed. Scalp entries after 2:10 are a NO, even from a phone check.
+the answer is NO, never a guess. The same goes for news: if no source could be reached, or there is a halt or a
+share offering, it's a NO. Python checks your positions, today's loss limit, the entry cutoff, releases and the
+$600 swing cap again right before the verdict, for phone checks too.
+
+**Turning GO alerts on:** set `go_pushes = true` under `[alerts]` in config.toml and restart the scanner. While
+it's false, reviews run and are saved, but no push has a ticket and no fill is linked to a GO.
 
 Read-only by design: every call uses `--permission-mode dontAsk`, an approved list of read tools,
 and a block list of every order/cancel/alert/watchlist/account tool. Agents cannot trade.
@@ -262,15 +268,25 @@ Every number is in `config.toml`, with the same values as LEDGER.md.
 ## How trades are tracked
 
 Every flagged setup gets an ID and a rule version in `logs/signals.jsonl`. When you log a buy within 30
-minutes of a GO, the trade is linked to it and keeps the planned entry, stop and target, so R is known even
+minutes of a GO that reached your phone, the trade is linked to it and keeps the planned entry, stop and target, so R is known even
 if you don't place a stop. Without a recent GO it's logged as your own idea. Closed scalps record slippage
 against the ask and whether they were held overnight.
+
+`python3 desk_stats.py 20` shows where setups dropped out over the last 20 days (not reviewed, NO and why, GO,
+bought) and how long reviews take.
+
+## When something fails
+
+- A daily job (brief, lists, recap, evening check, saving bars) that fails is tried up to 3 times, about 5
+  minutes apart. If it still fails you get one push, and the rest of the day goes on.
+- A push is tried 3 times. If it never arrives, the dashboard marks it, and one push lists what you missed once
+  the connection is back.
 
 ## Checking that it all works
 
 `python3 verify.py` runs the tests, checks RULES.md against the settings, replays data from raw reply to
 push text, compares live and backtest grades on saved bars, and breaks things on purpose to make sure bad
-data is blocked. It sends nothing. `python3 agents.py --grade SOXL scalp` tests the live Robinhood fetch.
+data is blocked. It sends nothing. GitHub runs it on every push too. `python3 agents.py --grade SOXL scalp` tests the live Robinhood fetch.
 
 ## Limits
 
@@ -280,26 +296,21 @@ data is blocked. It sends nothing. `python3 agents.py --grade SOXL scalp` tests 
 - **Lanes 2 and 3 are lists, not tickets.** Whether a catalyst is real takes judgment, so send the lists to Claude to grade.
 - **Holidays and economic releases are typed into `config.toml`.** Add CPI, jobs and Fed times each week.
 
-## Optional: Claude reviews (no extra bill)
-
-If Claude Code is installed and logged in on your Mac, set `enabled = true` under `[claude]` in
-local.toml. Claude then checks news on scalp tickets and looks for catalysts on the morning lane 2
-list. This uses your Claude plan's normal usage.
-
 ## Backtest
 
 `python3 backtest.py` replays lane 4 (pullback) on 2 years of daily bars with the scanner's own checks and exit rules, saves `logs/backtest.json` and shows it on the dashboard. `--no-breakeven` tests the rules without the +1R stop move. It doesn't cover the other lanes: catalyst and earnings swings need news.
 
 `python3 scalp_backtest.py` replays lane 1 (scalp) on saved 5-minute bars and compares the live rules
 with a naive baseline, after 0, 1 and 2 cents of costs. `--since 2026-12-23` uses only days the
-rules weren't chosen on. Live reviews use the same checks, score and stop.
+rules weren't chosen on, and `--until DATE` leaves out later ones. Live reviews use the same checks, score and stop.
 
-The current scalp rules came from the first version of this test (Oct 1 to Dec 22, 2026). They averaged
-+0.058R per trade after 1¢ of costs and +0.020R after 2¢. Both 95% ranges include zero, so the edge
-isn't proven.
+The current scalp rules came from the first version of this test (Oct 1 to Dec 22, 2026). With the errors in
+that version fixed, they averaged +0.076R per trade after 1¢ of costs and +0.057R after 2¢ on those days. Both
+95% ranges include zero, so the edge isn't proven.
 
 **The trial:** the scalp rules are frozen while they're tested on days that didn't pick them. The terms are
-in [TRIAL.md](TRIAL.md). Run `python3 trial.py` to see real fills, slippage and the test so far.
+in [TRIAL.md](TRIAL.md). `python3 trial.py` shows real fills, slippage and the test so far, and decides each
+review once it's due.
 
 Every run of either backtest is kept in its own file under `archive/runs/` with the commit, settings and
 a fingerprint of the data.

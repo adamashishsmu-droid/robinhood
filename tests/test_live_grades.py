@@ -104,11 +104,19 @@ def test_plan_asks_for_enough_bars_across_a_holiday():
 
 
 def test_model_graded_lane_score_is_added_up():
-    v = agents.add_up({"score": 9, "musts_pass": True, "checks": [
-        {"name": "ADX", "kind": "MUST", "pass": False}, {"name": "RSI", "kind": "GRADE", "pass": False},
-        {"name": "News", "kind": "GRADE", "pass": True}]})
-    assert (v["score"], v["musts_pass"], v["model_score"]) == (9, False, 9)
-    assert agents.add_up({"score": 9, "musts_pass": True, "checks": []})["musts_pass"] is False
+    news, day = {"catalyst": "Investor day", "earnings_date": "2027-01-26", "sentiment": "neutral"}, dt.date(2026, 12, 22)
+    row = lambda name, ok: {"name": name, "kind": "x", "pass": ok}
+    good = [row(n, True) for n in agents.LANE2]
+    up = lambda checks, **k: agents.add_up({"score": 3, "checks": checks}, dict(news, **k), day, CFG)
+    v = up(good)
+    assert (v["score"], v["musts_pass"], v["model_score"]) == (10, True, 3)
+    assert up([row("RSI(14) 50-70", False)] + [c for c in good if c["name"] != "RSI"])["score"] == 9
+    assert up(good[:-2])["score"] == 8                                   # a check left out is failed
+    assert up(good[1:])["musts_pass"] is False and up([])["musts_pass"] is False
+    assert up(good, sentiment="negative")["score"] == 9                  # news and catalyst come from the news agent
+    for bad in (dict(catalyst=None), dict(earnings_date=None), dict(earnings_date="2026-12-28"), dict(earnings_date="soon"),
+                dict(earnings_date="2026-10-28")):
+        assert up(good, **bad)["musts_pass"] is False
 
 
 # ---------- raw replies and news ----------
@@ -176,13 +184,15 @@ def test_missing_daily_bar_is_rebuilt():
 def go(minutes_ago=5, **k):
     sent = dt.datetime.now().astimezone() - dt.timedelta(minutes=minutes_ago)
     return dict(ticker="SOXL", lane="scalp", verdict="GO", time=sent.isoformat(), sent_at=sent.isoformat(), signal_id="sig-1",
-                rule_version="scalp-x", ticket=dict(entry=38.65, stop=38.10, target=39.11, shares=90),
+                review_id="r1", rule_version="scalp-x", ticket=dict(entry=38.65, stop=38.10, target=39.11, shares=90),
                 verifier={"quote": {"ask": 38.60}}, **k)
 
 
 def desk(tmp_path, *verdicts):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "verdicts.jsonl").write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+    for v in verdicts:
+        signals.mark_sent(v, tmp_path / "logs" / "sent.jsonl", dt.datetime.fromisoformat(v["sent_at"]))
     return tmp_path / "positions.toml"
 
 
@@ -227,9 +237,10 @@ def test_trial_decisions():
     t = trial.terms()
     f = trial.fills([closed(-250), closed(-250), dict(closed(-900), opened="2026-12-22")], t)
     assert f["n"] == 2 and "lost $500" in trial.stops(f, t)[0]                    # earlier trades don't count
-    slow = trial.fills([closed(1, slip_cents=3.0)] * 20, t)
+    bought = lambda cents: dict(closed(0), entry=50 + cents / 100, plan_ask=50.0)       # counts before it's sold
+    slow = trial.fills([], t, [bought(3)] * 20)
     assert "3c over the ask" in trial.stops(slow, t)[0] and trial.cost(slow, t) == 3
-    assert trial.stops(trial.fills([closed(1, slip_cents=9.0)] * 19, t), t) == []    # too few to judge
+    assert trial.stops(trial.fills([], t, [bought(9)] * 19), t) == []    # too few to judge
     good, thin = dict(avg_r=0.08, low=0.01), dict(avg_r=0.05, low=-0.01)
     mar, jun = dt.date(2027, 3, 22), dt.date(2027, 6, 16)
     assert trial.decision(dt.date(2027, 1, 7), t, thin, thin, []).startswith("Running")
@@ -237,3 +248,33 @@ def test_trial_decisions():
     assert trial.decision(mar, t, thin, thin, []).startswith("Continue")
     assert trial.decision(jun, t, good, good, []) == "PASS"
     assert trial.decision(jun, t, good, thin, []).startswith("FAIL")              # must also beat the baseline
+
+
+def test_each_review_is_decided_once_on_data_up_to_its_date(tmp_path, monkeypatch):
+    import research_store as store
+    t, path, seen = trial.terms(), tmp_path / "d.json", []
+    interim, final = dt.date(2027, 3, 22), dt.date(2027, 6, 16)
+    result = dict(avg_r=0.05, low=0.01, high=0.1)
+
+    def fake(records, cfg, t, f, until):
+        seen.append(until)
+        return {}, result, dict(low=0.01)
+    monkeypatch.setattr(trial, "backtest", fake)
+    monkeypatch.setattr(store, "missing", lambda *a: [])
+    run = lambda day: trial.reviews(day, t, {}, lambda skip: None, CFG, [], [], path=path)
+    assert run(interim - dt.timedelta(days=1)) == ([], "") and seen == []
+    out, _ = run(final + dt.timedelta(days=9))                                      # first run is late: both, in order
+    assert seen == [interim, final] and "Continue" in out[0] and out[1].endswith("PASS")
+    result["avg_r"] = -1
+    assert run(final + dt.timedelta(days=20)) == ([], "") and len(seen) == 2         # nothing is decided twice
+    path.unlink()
+    assert "STOP" in run(interim)[0][0]
+    assert "interim review" in trial._decisions(t, path)["stop"]["why"]
+    assert run(final) == ([], "")                                                    # a stop is final
+    path.unlink()                                                                    # a loss after the review date
+    trial.keep(t, "stop", {"why": "lost $600", "on": "2027-06-25", "by": "limit"}, path)
+    result["avg_r"] = 0.05
+    assert [x[-4:] for x in run(final + dt.timedelta(days=15))[0]][1] == "PASS"      # doesn't rewrite the review
+    path.unlink()
+    monkeypatch.setattr(store, "missing", lambda *a: ["2027-01-14: everything"])
+    assert "can't be decided" in run(interim)[1] and not path.exists()

@@ -4,12 +4,47 @@ Add or close with the command line instead of editing by hand:
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48
   python3 scanner.py --close MUU
 """
+import contextlib
 import datetime as dt
+import functools
+import json
+import logging
+import math
+import os
+import secrets
 import tomllib
 from pathlib import Path
 
 PATH = Path(__file__).parent / "positions.toml"
 LANES = ("scalp", "catalyst", "earnings", "pullback", "hold")
+log = logging.getLogger("scanner")
+
+
+@contextlib.contextmanager
+def _lock(path):
+    """One writer at a time, across threads and programs (scanner, dashboard, Terminal)."""
+    import fcntl
+    p = Path(path).parent / "logs" / "positions.lock"
+    p.parent.mkdir(exist_ok=True)
+    with open(p, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _one_at_a_time(fn):
+    """Hold the lock from reading the file to saving it, so no change is lost."""
+    @functools.wraps(fn)
+    def run(*a, path=PATH, **k):
+        with _lock(path):
+            return fn(*a, path=path, **k)
+    return run
+
+
+def _num(x, name, above=None):
+    v = float(x)
+    if not math.isfinite(v) or v < 0 or (above is not None and v <= above):
+        raise ValueError(f"{name} must be a number" + (" above 0" if above == 0 else ", 0 or more"))
+    return v
 
 
 def load(path=PATH):
@@ -29,7 +64,7 @@ def _val(v):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return repr(v)
-    return '"' + str(v).replace('"', "'") + '"'
+    return json.dumps(str(v), ensure_ascii=False).replace("\x7f", "")      # TOML escapes text the same way
 
 
 def save(data, path=PATH):
@@ -39,11 +74,16 @@ def save(data, path=PATH):
             out.append(f"[[{kind}]]")
             out += [f"{k} = {_val(v)}" for k, v in item.items()]
             out.append("")
-    path.write_text("\n".join(out))
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")       # a crash leaves the old file whole
+    try:
+        tmp.write_text("\n".join(out))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def _log_trade(path, action, p):
-    import json
+def _log_trade(path, action, p, must=False):
+    """Append to the journal. must=True raises if it can't be written."""
     try:
         f = Path(path).parent / "logs" / "trades.jsonl"
         f.parent.mkdir(exist_ok=True)
@@ -51,12 +91,13 @@ def _log_trade(path, action, p):
             fh.write(json.dumps({"date": dt.date.today().isoformat(), "time": f"{dt.datetime.now():%H:%M:%S}",
                                  "action": action, **p}) + "\n")
     except OSError:
-        pass
+        if must:
+            raise
+        log.warning("couldn't write %s to the trade journal", action)
 
 
 def trades_on(day, path=PATH):
     """[(action, position dict)] logged on `day` (adds and closes)."""
-    import json
     out = []
     try:
         for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
@@ -76,19 +117,23 @@ def _ledger(path, text):
     ledger.append(f"{dt.datetime.now():%H:%M} {text}", path=Path(path).parent / "LEDGER.md")
 
 
+@_one_at_a_time
 def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
     if lane not in LANES:
         raise ValueError(f"lane must be one of {', '.join(LANES)}")
+    ticker, n = ticker.upper(), int(shares)
+    if n <= 0:
+        raise ValueError("shares must be above 0")
+    entry, stop, target = _num(entry, "entry", above=0), _num(stop, "stop"), _num(target, "target")
+    opened = dt.date.fromisoformat(opened).isoformat() if opened else dt.date.today().isoformat()
     data = load(path)
-    ticker = ticker.upper()
     if any(p["ticker"] == ticker for p in data["position"]):
         raise ValueError(f"{ticker} is already open; --close it first")
     data["position"].append(dict(
-        ticker=ticker, lane=lane, shares=int(shares), entry=float(entry), stop=float(stop),
-        target=float(target), opened=opened or dt.date.today().isoformat()))
+        ticker=ticker, lane=lane, shares=n, entry=entry, stop=stop, target=target, opened=opened))
     if data["position"][-1]["opened"] == dt.date.today().isoformat():      # link it to the GO that led to it
         import signals
-        go = signals.recent_go(ticker, lane, dt.datetime.now().astimezone(), Path(path).parent / "logs" / "verdicts.jsonl")
+        go = signals.recent_go(ticker, dt.datetime.now().astimezone(), Path(path).parent / "logs" / "verdicts.jsonl", lane)
         data["position"][-1].update(signals.plan_fields(go))
     save(data, path)
     p = data["position"][-1]
@@ -107,45 +152,79 @@ def r_multiple(p, exit_price):
     return None, None
 
 
-def close(ticker, exit_price=None, path=PATH):
-    """Remove a position after you sold it. With exit_price, the journal records P&L and R."""
+def _closed(p, exit_price):
+    """(journal record, ledger line) for a position being closed."""
+    rec = dict(p)
+    if exit_price is None:
+        return rec, f"Removed {p['ticker']} ({p['lane']}) from tracking, no exit price given."
+    rec["exit"] = exit_price
+    rec["pnl"] = round((exit_price - p["entry"]) * p["shares"], 2)
+    rec["r"], basis = r_multiple(p, exit_price)
+    if basis:
+        rec["r_basis"] = basis
+    if p.get("plan_ask"):
+        rec["slip_cents"] = round((p["entry"] - p["plan_ask"]) * 100, 1)
+    if p["lane"] == "scalp":
+        rec["overnight"] = p["opened"] != dt.date.today().isoformat()
+    r_txt = f", {rec['r']:+.2f}R" + (" vs the planned stop" if basis == "plan" else "") if rec["r"] is not None else ""
+    return rec, (f"Sold {p['shares']} {p['ticker']} @ {exit_price:.2f} ({p['lane']}): P&L "
+                 f"{'-' if rec['pnl'] < 0 else '+'}${abs(rec['pnl']):,.2f}{r_txt} "
+                 f"[({exit_price:.2f} - {p['entry']:.2f}) x {p['shares']}].")
+
+
+def _already_logged(path, p):
+    """True if this exact position's sale is the last thing in the journal for its stock: a crash came
+    between the journal and the save, so logging it again would count the P&L twice."""
+    last = None
+    try:
+        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
+            try:
+                t = json.loads(ln)
+            except ValueError:
+                continue
+            if t.get("ticker") == p["ticker"]:
+                last = t
+    except OSError:
+        return False
+    same = ("entry", "shares", "opened")
+    return bool(last) and last.get("action") == "closed" and "exit" in last and all(last.get(k) == p[k] for k in same)
+
+
+@_one_at_a_time
+def close(ticker, exit_price=None, path=PATH, sure=False):
+    """Remove a position after you sold it. With exit_price, the journal records P&L and R.
+    The journal is written first: if that fails, the position stays open and nothing is lost."""
+    x = None if exit_price in (None, "") else _num(exit_price, "exit price", above=0)
     data = load(path)
     gone = [p for p in data["position"] if p["ticker"] == ticker.upper()]
-    data["position"] = [p for p in data["position"] if p["ticker"] != ticker.upper()]
     if not gone:
         raise ValueError(f"{ticker.upper()} isn't in positions.toml")
+    for p in gone:                      # a slipped decimal would put a huge false loss in the journal and the trial
+        off = abs(x / p["entry"] - 1) if x and p["entry"] else 0
+        if off > (0.25 if p["lane"] == "scalp" else 0.6) and not sure:
+            raise ValueError(f"nothing saved: {x:g} is {off:.0%} away from your {p['entry']:g} entry. If it's right, run: "
+                             f"python3 scanner.py --close {p['ticker']} {x:g} sure")
+    data["position"] = [p for p in data["position"] if p["ticker"] != ticker.upper()]
+    done = [_closed(p, x) for p in gone]
+    for p, (rec, _) in zip(gone, done):
+        if not _already_logged(path, p):
+            _log_trade(path, "closed", rec, must=True)
     save(data, path)
-    for p in gone:
-        rec = dict(p)
-        if exit_price not in (None, ""):
-            x = float(exit_price)
-            rec["exit"] = x
-            rec["pnl"] = round((x - p["entry"]) * p["shares"], 2)
-            rec["r"], basis = r_multiple(p, x)
-            if basis:
-                rec["r_basis"] = basis
-            if p.get("plan_ask"):
-                rec["slip_cents"] = round((p["entry"] - p["plan_ask"]) * 100, 1)
-            if p["lane"] == "scalp":
-                rec["overnight"] = p["opened"] != dt.date.today().isoformat()
-            r_txt = f", {rec['r']:+.2f}R" + (" vs the planned stop" if basis == "plan" else "") if rec["r"] is not None else ""
-            _ledger(path, f"Sold {p['shares']} {p['ticker']} @ {x:.2f} ({p['lane']}): P&L "
-                          f"{'-' if rec['pnl'] < 0 else '+'}${abs(rec['pnl']):,.2f}{r_txt} "
-                          f"[({x:.2f} - {p['entry']:.2f}) x {p['shares']}].")
-        else:
-            _ledger(path, f"Removed {p['ticker']} ({p['lane']}) from tracking, no exit price given.")
-        _log_trade(path, "closed", rec)
+    for _, line in done:
+        _ledger(path, line)
     return data
 
 
+@_one_at_a_time
 def move_stop(ticker, new_stop, path=PATH):
     """Change a stop (for example to breakeven at +1R). Keeps the original stop for R math."""
+    new_stop = _num(new_stop, "stop")
     data = load(path)
     for p in data["position"]:
         if p["ticker"] == ticker.upper():
             if p["stop"]:                  # a first stop on a trade that had none is the original
                 p.setdefault("orig_stop", p["stop"])
-            old, p["stop"] = p["stop"], float(new_stop)
+            old, p["stop"] = p["stop"], new_stop
             save(data, path)
             _log_trade(path, "stop", dict(p, old_stop=old))
             _ledger(path, f"Moved {p['ticker']} stop {old:.2f} -> {p['stop']:.2f} (OCO replaced on Fidelity).")
@@ -155,7 +234,6 @@ def move_stop(ticker, new_stop, path=PATH):
 
 def journal(path=PATH):
     """Closed trades that have an exit price, oldest first."""
-    import json
     out = []
     try:
         for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
@@ -165,6 +243,26 @@ def journal(path=PATH):
                 continue
             if t.get("action") == "closed" and "exit" in t:
                 out.append(t)
+    except OSError:
+        pass
+    return out
+
+
+def opened_trades(path=PATH):
+    """Every fill logged so far, oldest first (still open or not)."""
+    out = []
+    try:
+        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
+            try:
+                t = json.loads(ln)
+            except ValueError:
+                continue
+            if t.get("action") == "opened":
+                out.append(t)
+            elif t.get("action") == "closed" and not t.get("exit"):      # removed with no sale price: a wrong entry
+                same = [x for x in out if all(x.get(k) == t.get(k) for k in ("ticker", "opened", "entry", "shares"))]
+                if same:
+                    out.remove(same[-1])
     except OSError:
         pass
     return out
@@ -202,15 +300,17 @@ def held_tickers(data):
     return {p["ticker"] for p in data["position"]}
 
 
+@_one_at_a_time
 def add_watch(ticker, direction, level, note="", path=PATH):
     if direction not in ("above", "below"):
         raise ValueError("direction must be above or below")
     data = load(path)
-    data["watch"].append({"ticker": ticker.upper(), direction: float(level), "note": note})
+    data["watch"].append({"ticker": ticker.upper(), direction: _num(level, "level", above=0), "note": note})
     save(data, path)
     return data
 
 
+@_one_at_a_time
 def remove_watch(ticker, path=PATH):
     data = load(path)
     data["watch"] = [w for w in data["watch"] if w["ticker"] != ticker.upper()]
@@ -218,6 +318,7 @@ def remove_watch(ticker, path=PATH):
     return data
 
 
+@_one_at_a_time
 def add_skip(ticker, days=7, today=None, path=PATH):
     """Hide a ticker from the swing scans and scalp alerts for `days` calendar days (you passed on it)."""
     today = today or dt.date.today()
@@ -229,6 +330,7 @@ def add_skip(ticker, days=7, today=None, path=PATH):
     return until
 
 
+@_one_at_a_time
 def remove_skip(ticker, path=PATH):
     data = load(path)
     data["skip"] = [k for k in data["skip"] if k["ticker"] != ticker.upper()]
@@ -240,6 +342,7 @@ def skipped(data, today=None):
     return {k["ticker"] for k in data.get("skip", []) if dt.date.fromisoformat(k["until"]) >= today}
 
 
+@_one_at_a_time
 def add_checked(tickers, days=0, today=None, path=PATH):
     """Names Claude already reviewed from the morning lists: leave them out of that push
     through today plus `days` more calendar days. They still count for the pullback scans."""
@@ -253,6 +356,7 @@ def add_checked(tickers, days=0, today=None, path=PATH):
     return dt.date.fromisoformat(until)
 
 
+@_one_at_a_time
 def remove_checked(path=PATH):
     data = load(path)
     data["checked"] = []

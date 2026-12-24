@@ -2,13 +2,22 @@
 import pytest
 
 import agents
+import alerts
 import data
+import trial
 
 
 @pytest.fixture(autouse=True)
-def no_outside_calls(monkeypatch):
+def no_outside_calls(monkeypatch, tmp_path_factory):
     def blocked(*a, **k):
         raise AssertionError("a test tried to call Claude or download data: stub it")
     monkeypatch.setattr(agents, "claude_path", lambda: "claude-is-blocked-in-tests")
     monkeypatch.setattr(data.yf, "Ticker", blocked)
     monkeypatch.setattr(data.yf, "download", blocked)
+    # your real losses and trial decisions must not change what a test sees
+    monkeypatch.setattr(agents, "lost_today", lambda day: 0.0)
+    monkeypatch.setattr(trial, "live_stop", lambda: "")
+    # and no push, ping or line in the real alert history
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", blocked)
+    monkeypatch.setattr(alerts, "heartbeat", lambda cfg: False)
+    monkeypatch.setattr(alerts, "HISTORY", tmp_path_factory.mktemp("history") / "alerts.jsonl")

@@ -7,3 +7,4 @@ positions.toml
 .DS_Store
 LEDGER.md
 archive/
+.positions.toml.*

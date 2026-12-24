@@ -51,7 +51,8 @@ def test_buttons_change_positions_file(tmp_path, monkeypatch):
     ck = {"k": "secret-key"}
     (tmp_path / "morning_today.json").write_text(json.dumps(
         {"date": TODAY.isoformat(), "names": ["META", "DIS"], "lane2": ["META 722"], "lane3": []}))
-    s, _, msg = app.handle("POST", "/api/checked-morning", ck, {}, {})   # ntfy action button
+    s, _, msg = app.handle("POST", "/api/checked-morning", 
+                           {"t": alerts.action_token(app.cfg, "checked-morning", TODAY)}, {}, {})   # ntfy action button
     assert s == 200 and "META" in msg
     assert pos.checked(pos.load(p), TODAY) == {"META", "DIS"}
     assert pos.checked(pos.load(p), TODAY + dt.timedelta(days=1)) == set()
@@ -89,8 +90,8 @@ def test_push_adds_click_link(monkeypatch, tmp_path):
     monkeypatch.setattr(alerts.urllib.request, "urlopen", lambda req, timeout: sent.update(req.headers) or Resp())
     cfg = {"alerts": {"ntfy_server": "https://ntfy.sh", "ntfy_topic": "t"},
            "dashboard": {"url": "http://m:8765", "token": "abc"}}
-    alerts.push(cfg, "Hi", "body", actions=["http, Mark all checked, http://m:8765/api/x?k=abc, method=POST"])
-    assert sent["Click"] == "http://m:8765?k=abc"
+    alerts.push(cfg, "Hi", "body", actions=["http, Mark all checked, http://m:8765/api/x?t=1, method=POST"])
+    assert sent["Click"] == "http://m:8765"                       # the key never goes through ntfy
     assert sent["Actions"].startswith("http, Mark all checked")
     assert alerts.today_alerts(tmp_path / "a.jsonl")[0]["title"] == "Hi"
 

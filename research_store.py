@@ -7,6 +7,7 @@ Yahoo only keeps about 60 days of 5-minute bars, so finished days are saved here
 
   python3 research_store.py             save every finished day Yahoo still has (safe to repeat)
 """
+import collections
 import datetime as dt
 import gzip
 import hashlib
@@ -14,6 +15,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pandas as pd
@@ -38,7 +40,7 @@ def _write_day(path, d):
     """Write to a temporary name first, so a crash can't leave half a file."""
     d = d.sort_values(["ticker", "time"])
     text = d.assign(time=[t.isoformat() for t in d["time"]])[["ticker", "time"] + COLS].to_csv(index=False)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")       # two savers can't share one
     tmp.write_bytes(gzip.compress(text.encode(), mtime=0))
     os.replace(tmp, path)
 
@@ -88,6 +90,23 @@ def load_bars(root=None):
         return {}, []
     d = pd.concat([_read_day(f) for f in files])
     return {t: g.set_index("time")[COLS].sort_index() for t, g in d.groupby("ticker")}, files
+
+
+def missing(bars, cfg, since, until, skip=()):
+    """Trading days that aren't fully saved, as text. TECS trades in as few as 79% of 5-minute slots on a
+    normal day, so under 75% means the download was short."""
+    import scanner
+    out, day = [], since
+    counts = {t: collections.Counter(b.index.date) for t, b in bars.items()}
+    while day <= until:
+        s = scanner.session(day, cfg)
+        if s and day not in skip:
+            slots = (s[1] - s[0]) / dt.timedelta(minutes=5)
+            short = [t for t in tickers(cfg) if counts.get(t, {}).get(day, 0) < 0.75 * slots]
+            if short:
+                out.append(f"{day}: " + ("everything" if len(short) == len(tickers(cfg)) else " ".join(short)))
+        day += dt.timedelta(days=1)
+    return out
 
 
 def fingerprint(files):

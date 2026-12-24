@@ -26,6 +26,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import positions as pos
@@ -143,7 +145,6 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=Tr
     """One call whose reply is a JSON object. A reply with no JSON gets one retry that asks for the
     JSON only. News calls also get "news_source", read from the tool replies, not the model."""
     text, replies = call_claude(prompt, tools, model, timeout, builtin)
-    retried = None                       # what a retry reached, when there was one
     try:
         out = parse_json(text)
     except ValueError:
@@ -151,12 +152,11 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=Tr
                     str(text)[:300].replace("\n", " "))
         if not _retry:
             raise
-        out = run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
-                         tools, model, timeout, builtin, _retry=False)
-        retried = out.get("news_source") if isinstance(out, dict) else None
+        # the retry starts over, so only what it reached itself counts as its source
+        return run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
+                          tools, model, timeout, builtin, _retry=False)
     if AV + "NEWS_SENTIMENT" in tools and isinstance(out, dict):
-        rank = ("none", "web search only", "news feed").index
-        out["news_source"] = max(retried or "none", news_status(replies), key=rank)     # never the model's claim
+        out["news_source"] = news_status(replies)                                       # never the model's claim
     return out
 
 
@@ -198,10 +198,17 @@ def budget(cfg, now, window=None):
     return {"cap": cap, "idea": ideas, "scalp": scalp_now, "scalp_total": scalp_total, "swing_reserve": reserve}
 
 
+_SLOTS = threading.Lock()
+
+
 def take_slot(cfg, today=None, path=None, kind="swing", now=None, window=None):
     """(True, "") and counts one if a review is allowed, else (False, "cap" | "paced").
     Kinds: scalp (paced across the scalp window), swing (pullback/catalyst), idea (morning ideas)."""
-    today = today or dt.date.today()
+    with _SLOTS:
+        return _take_slot(cfg, today or dt.date.today(), path, kind, now, window)
+
+
+def _take_slot(cfg, today, path, kind, now, window):
     u = _usage(today, path)
     b = budget(cfg, now or dt.datetime.now(), window)
     used = u["by_kind"].get(kind, 0)
@@ -215,7 +222,9 @@ def take_slot(cfg, today=None, path=None, kind="swing", now=None, window=None):
     u["by_kind"][kind] = used + 1
     p = Path(path or _usage_file())
     p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps(u))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(u))
+    os.replace(tmp, p)
     return True, ""
 
 
@@ -250,7 +259,66 @@ def info_only(cfg, lane):
     return lane == "pullback" and not cfg.get("alerts", {}).get("pullback_go", False)
 
 
+def go_off(cfg):
+    """True while GO alerts are switched off: reviews still run and are saved, but no push carries a ticket."""
+    return not cfg.get("alerts", {}).get("go_pushes", False)
+
+
 # ---------- risk manager (Python, never a model) ----------
+def lost_today(day):
+    """Realized scalp P&L for the day, from the trade journal."""
+    return pos.realized_today("scalp", day)
+
+
+def pending_swing_risk(cfg, ticker, day, book):
+    """Dollar risk of today's other GO swings that you haven't bought or skipped."""
+    if go_off(cfg):
+        return 0.0
+    latest = {}
+    try:
+        lines = (LOGS / "verdicts.jsonl").read_text().splitlines()
+    except OSError:
+        return 0.0
+    for ln in lines:
+        try:
+            v = json.loads(ln)
+            if v["time"].startswith(day.isoformat()) and v["lane"] in ("catalyst", "pullback") and not info_only(cfg, v["lane"]):
+                latest[v["ticker"]] = (v["ticket"]["risk"] if v["verdict"] == "GO" and v.get("ticket") else 0.0,
+                                       dt.datetime.fromisoformat(v["time"]).strftime("%H:%M:%S"))
+        except (ValueError, KeyError, TypeError):
+            continue
+    gone = pos.held_tickers(book) | pos.skipped(book, day) | {ticker}
+    bought = [(t["ticker"], t.get("time", "")) for what, t in pos.trades_on(day) if what == "opened"]     # after its GO
+    return sum(risk for t, (risk, at) in latest.items() if t not in gone and not any(b == t and when >= at for b, when in bought))
+
+
+def desk_problems(cfg, lane, ticker, at, book, ticket):
+    """The desk's own limits at this moment: entry times, releases, the daily loss limit, the trial and swing risk."""
+    import scanner
+    import trial
+    out = []
+    release = scanner.in_event_quiet(at, cfg)
+    if release:
+        out.append(f"a release is due at {release[11:]} CT")
+    if lane == "scalp":
+        w = scanner.windows(at, cfg)
+        if not w:
+            out.append("the market is closed today")
+        elif not w["first_entry"] <= at <= w["last_entry"]:
+            out.append(f"scalp entries are {scanner.clock(w['first_entry'])}-{scanner.clock(w['last_entry'])} CT")
+        limit = cfg["scalp"].get("daily_loss_limit", 0)
+        if limit and not lost_today(at.date()) > -limit:
+            out.append(f"scalps have lost ${limit:,.0f} or more today: no more until tomorrow")
+        stopped = trial.live_stop()
+        if stopped:
+            out.append(f"the scalp trial is stopped: {stopped}")
+    elif ticket:
+        pending, cap = pending_swing_risk(cfg, ticker, at.date(), book), cfg["pullback"]["combined_risk_cap"]
+        if pending and pos.swing_risk(book) + pending + ticket["risk"] > cap:
+            out.append(f"with today's other GO swings, lanes 2+4 risk would pass ${cap:,.0f}: skip one of them first")
+    return out
+
+
 def risk_ticket(cfg, lane, entry, stop, target, book, ticker, risk_scale=1.0):
     """Shares, dollar risk and the hard limits. Returns (ticket or None, problems list)."""
     problems = []
@@ -299,6 +367,9 @@ def lane_rules(lane):
 
 def verifier_prompt(ticker, lane, scanner_note, now):
     tf = "5-minute bars for today's session" if lane == "scalp" else "daily bars (several months back)"
+    names = "\n".join(f'- "{n}" ({kind}): {what}' for n, (kind, what) in LANE2.items())
+    listed = (f"\nReturn exactly these checks, with these names, and nothing else. Another agent checks the catalyst, "
+              f"earnings date and news.\n{names}\n") if lane == "catalyst" else ""
     return f"""Re-grade this possible {lane} setup on Robinhood data. Time now: {now:%Y-%m-%d %H:%M} CT.
 Ticker: {ticker}. The rules scanner (rough Yahoo data) said: {scanner_note}
 
@@ -306,7 +377,7 @@ Rules (MUST = all must pass; GRADE = each miss costs ~1 point; score out of 10):
 {lane_rules(lane)}
 
 Fetch what you need with the Robinhood tools ({tf}; VWAP for scalps; SPY/QQQ and VIX for the market check).
-Propose entry (scalp: ask + 0.05; swing: price + 0.05), a stop that follows the rules, and a target.
+{listed}Propose entry (scalp: ask + 0.05; swing: price + 0.05), a stop that follows the rules, and a target.
 JSON: {{"price": number, "score": int, "musts_pass": bool,
  "checks": [{{"name": str, "kind": "MUST"|"GRADE", "value": str, "pass": bool}}],
  "entry": number, "stop": number, "target": number, "summary": "one sentence"}}"""
@@ -335,14 +406,53 @@ def calendar_gap(cfg, today, days=21):
 
 def news_prompt(ticker, lane, now, cfg=None):
     need = ("Lane 2 REQUIRES a named catalyst within about a week (product, guidance, sector news, "
-            "conference). Past news does not count." if lane == "catalyst" else
+            "conference). Past news does not count. Leave catalyst null if there isn't one." if lane == "catalyst" else
             "Look for anything that makes this a bad trade right now: earnings soon, a halt, an offering, "
             f"a downgrade, {release_rule(cfg, now)}.")
     return f"""News and catalyst check for {ticker} ({lane} lane). Time now: {now:%Y-%m-%d %H:%M} CT.
 {need}
 Use Alpha Vantage NEWS_SENTIMENT (last 3 days), the Robinhood earnings calendar, and web search if needed.
 JSON: {{"catalyst": str or null, "catalyst_date": str or null, "earnings_date": str or null,
- "sentiment": "positive"|"neutral"|"negative"|"unknown", "red_flags": [str], "summary": "one sentence"}}"""
+ "sentiment": "positive"|"neutral"|"negative"|"unknown", "red_flags": [str], "blocks": [{{"type": str, "detail": str}}],
+ "summary": "one sentence"}}
+"blocks" is only for a fact you found that stops the trade, with "type" one of: "halt" (trading in {ticker} is
+halted now), "offering" (a share offering by {ticker} was announced in the last 3 days), "release" (the release rule
+above){', "earnings" (a report before the exit)' if lane != "scalp" else ""}. Use [] when none apply. Every other worry goes in red_flags."""
+
+
+NO_NEWS, BAD_NEWS = "news not checked: the news feed and web search both failed", "the news reply was incomplete"
+
+
+def _named_catalyst(news):
+    return str(news.get("catalyst") or "none").strip().lower() not in ("none", "null", "n/a", "")
+
+
+def _earnings(news, today):
+    """(days until the next report, or None if no usable date was found, the text to show)."""
+    day = re.match(r"\d{4}-\d\d-\d\d", str(news.get("earnings_date") or ""))
+    try:
+        left = (dt.date.fromisoformat(day[0]) - today).days
+    except (TypeError, ValueError):
+        return None, f"no usable date ({news.get('earnings_date') or 'none found'})"
+    return (left, day[0]) if left >= 0 else (None, f"no usable date ({day[0]} is the last report, not the next)")
+
+
+def news_problems(news, lane, today, cfg):
+    """Why the news check blocks a GO: it reached nothing, or it found something a written rule forbids."""
+    if news.get("news_source", "none") == "none":
+        return [NO_NEWS]
+    blocks = news.get("blocks")
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) and b.get("type") for b in blocks):
+        return [BAD_NEWS]
+    out = [f"{b['type']}: {b.get('detail') or 'found by the news check'}" for b in blocks]
+    if lane == "catalyst" and not _named_catalyst(news):
+        out.append("no named catalyst")
+    left, said = _earnings(news, today)
+    if lane != "scalp" and left is None and news.get("earnings_date"):
+        out.append(f"earnings: {said}")
+    if lane != "scalp" and left is not None and left <= cfg.get(lane, {}).get("earnings_buffer_days", 7):
+        out.append(f"earnings in {left} days ({said})")
+    return out
 
 
 def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg=None):
@@ -362,14 +472,40 @@ JSON: {{"verdict": "GO"|"NO", "score": int, "rule_broken": "the written rule tha
  "reason": "one or two short sentences a trader can act on"}}"""
 
 
-def add_up(verifier):
-    """Score a model-graded lane from its own list of checks: 10 minus one per failed GRADE."""
-    checks = [c for c in verifier.get("checks", []) if isinstance(c, dict)]
-    musts = [c for c in checks if c.get("kind") == "MUST"]
-    grades = [c for c in checks if c.get("kind") == "GRADE"]
-    return dict(verifier, model_score=verifier.get("score"),
-                score=10 - sum(not c.get("pass") for c in grades) if grades else 0,
-                musts_pass=bool(musts) and all(c.get("pass") for c in musts))
+# What the lane 2 verifier must answer, by name. It has no news tools, so Python adds Catalyst, Earnings and News
+# from the news agent's reply. RULES.md has the full wording.
+LANE2 = {"SMA": ("MUST", "price above the 20 and 50 daily SMA, with the 20 above the 50"),
+         "ADX": ("MUST", "daily ADX at least 20"),
+         "Market": ("GRADE", "fails only if SPY and QQQ are both below VWAP and their 9 EMA"),
+         "RSI": ("GRADE", "RSI 50-70"),
+         "Support": ("GRADE", "entry within 1 ATR of support, not after a 3+ day run"),
+         "OBV": ("GRADE", "OBV rising over 10 days"),
+         "Strength": ("GRADE", "stronger than QQQ over 5 and 20 days")}
+
+
+def add_up(verifier, news, today, cfg):
+    """Lane 2's checks and score: 10 minus one per failed GRADE. Only a real true passes ("false" is text), a check
+    listed twice needs both to pass, and one left out is failed. The model's own score is kept, never used."""
+    verifier = verifier if isinstance(verifier, dict) else {}
+    found = {}
+    for c in verifier.get("checks") or []:
+        if isinstance(c, dict):
+            found.setdefault(re.split(r"[^a-z0-9]", str(c.get("name")).strip().lower())[0], []).append(c)
+    checks = []
+    for name, (kind, _) in LANE2.items():
+        rows = found.get(name.lower(), [])
+        checks.append(dict(name=name, kind=kind, value=str(rows[0].get("value", "")) if rows else "not checked",
+                           **{"pass": bool(rows) and all(c.get("pass") is True for c in rows)}))
+    days, said = _earnings(news, today)
+    row = lambda name, kind, value, ok: checks.append(dict(name=name, kind=kind, value=str(value), **{"pass": bool(ok)}))
+    row("Catalyst", "MUST", news.get("catalyst") or "none found", _named_catalyst(news))
+    row("Earnings", "MUST", said, days is not None and days > cfg["catalyst"]["earnings_buffer_days"])
+    row("News", "GRADE", news.get("sentiment") or "unknown", news.get("sentiment") in ("positive", "neutral"))
+    out = dict(verifier, checks=checks, grader="model", model_score=verifier.get("score"),
+               score=10 - sum(c["kind"] == "GRADE" and not c["pass"] for c in checks),
+               musts_pass=all(c["pass"] for c in checks if c["kind"] == "MUST"))
+    out.pop("risk_scale", None)                                  # sizing is Python's job
+    return out
 
 
 def model_grade(cfg, ticker, lane, scanner_note, now, runner):
@@ -380,7 +516,17 @@ def model_grade(cfg, ticker, lane, scanner_note, now, runner):
     if not v.get("price"):                 # data hiccup: one retry before grading on nothing
         log.info("verifier got no data for %s, retrying once", ticker)
         v = ask()
-    return add_up(v)
+    return v
+
+
+def python_grade(cfg, ticker, lane, now):
+    """live_grades.grade, with the replies checked before they're graded and no grade without a VIX reading."""
+    import data_checks
+    import live_grades
+    if lane == "scalp" and ticker not in cfg["tickers"]["bull"] + cfg["tickers"]["inverse"]:
+        return data_checks.not_graded(f"{ticker} isn't on the scalp list in config.toml")
+    v = live_grades.grade(cfg, ticker, lane, now, fetcher=data_checks.checked_fetch(ticker, lane))
+    return data_checks.need_vix(v) if lane == "scalp" else v
 
 
 def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, scanner_score=None,
@@ -388,11 +534,11 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     """Full team review. Returns a dict with verdict, score, reason, ticket, details.
     Scalps and pullbacks are graded in Python on Robinhood data (live_grades.py)."""
     a = cfg.get("agents", {})
-    book = book or pos.load()
+    t0 = time.monotonic()
+    clock = lambda: now + dt.timedelta(seconds=time.monotonic() - t0)       # the review takes a minute or more
     signal_id = signal_id or signals.new_id(ticker, lane, now)
     if grader is None and lane in ("scalp", "pullback"):
-        import live_grades
-        grader = live_grades.grade
+        grader = python_grade
     with cf.ThreadPoolExecutor(2) as ex:
         fv = (ex.submit(grader, cfg, ticker, lane, now) if grader else
               ex.submit(model_grade, cfg, ticker, lane, scanner_note, now, runner))
@@ -403,10 +549,20 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
             news = fn.result()
         except Exception as e:
             news = {"summary": f"news check failed: {e}", "red_flags": ["news check failed"], "news_source": "none"}
-    ticket, problems = risk_ticket(cfg, lane, verifier.get("entry"), verifier.get("stop"),
-                                   verifier.get("target"), book, ticker, verifier.get("risk_scale", 1.0))
-    min_score = (rules.needed_score(now, cfg, ticker=ticker) if lane == "scalp"
-                 else cfg["pullback"]["min_score"])
+    news = news if isinstance(news, dict) else {"summary": "unreadable news reply", "news_source": "none"}
+    news["red_flags"] = [str(x) for x in news.get("red_flags") or []]
+    if not grader:
+        verifier = add_up(verifier, news, now.date(), cfg)
+    graded_at = clock()
+
+    def limits():
+        """(ticket, problems, score needed) with the positions, losses and time as they are right now."""
+        at, b = clock(), book or pos.load()
+        k, bad = risk_ticket(cfg, lane, verifier.get("entry"), verifier.get("stop"), verifier.get("target"), b, ticker,
+                             min(1.0, verifier.get("risk_scale", 1.0)))
+        bad = bad + news_problems(news, lane, at.date(), cfg) + desk_problems(cfg, lane, ticker, at, b, k)
+        return k, bad, rules.needed_score(at, cfg, ticker=ticker) if lane == "scalp" else cfg["pullback"]["min_score"]
+    ticket, problems, min_score = limits()
     score = int(verifier.get("score") or 0)      # always the added-up score, never the orchestrator's
     if verifier.get("data_problem"):
         ticket, problems = None, [f"not graded: {verifier['data_problem']}"]
@@ -415,22 +571,31 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     else:
         final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg), [],
                        a.get("model", "sonnet"), a.get("timeout_seconds", 240))
-    verdict = str(final.get("verdict", "NO")).upper()
+        ticket, problems, min_score = limits()            # again: things change while the models answer
+    final = final if isinstance(final, dict) else {}
+    verdict = str(final.get("verdict", "")).upper()
+    if verdict not in ("GO", "NO"):                       # no answer is a NO, and is never turned into a GO
+        verdict, final = "NO", {"verdict": "NO", "rule_broken": "no answer",
+                                "reason": "The final check gave no usable answer. Try again."}
+    final["reason"] = str(final.get("reason") or "")
     rules_met = bool(verifier.get("musts_pass")) and score >= min_score and not problems and bool(ticket)
     # code has the last word on hard rules, whatever the model said
     if verdict == "GO" and not rules_met:
         verdict = "NO"
-        final["reason"] = (final.get("reason", "") + " (overruled: a hard rule failed)").strip()
+        final["reason"] = (final["reason"] + " (overruled: " + (problems[0] if problems else "a hard rule failed") + ")").strip()
     # and on the 8/10 rule: rules met and no written rule named as broken = GO (lane 2's catalyst stays judgment)
     elif verdict == "NO" and rules_met and lane != "catalyst" and not final.get("rule_broken"):
         verdict = "GO"
         final["reason"] = (final.get("reason", "") + " (GO by the 8/10 rule: every MUST passed, no rule broken; "
                            "the concerns above are notes)").strip()
-    out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, reason=final.get("reason", ""),
+    # nothing wrong with the setup itself, the data or news just couldn't be had: worth one more try
+    unlucky = verdict == "NO" and bool(verifier.get("data_problem") or (
+        verifier.get("musts_pass") and score >= min_score and problems and set(problems) <= {NO_NEWS, BAD_NEWS}))
+    out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, unlucky=unlucky, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, verifier=verifier, news=news, time=now.isoformat(),
                scanner_score=scanner_score, signal_id=signal_id, source=source,
-               rule_version=signals.rule_version(cfg, lane), commit=signals.commit(),
-               sent_at=dt.datetime.now(now.tzinfo).isoformat())
+               rule_version=signals.rule_version(cfg, lane), commit=signals.commit(), review_id=signals.new_id(ticker, lane, now),
+               graded_at=graded_at.isoformat(), sent_at=dt.datetime.now(now.tzinfo).isoformat())
     try:
         LOGS.mkdir(exist_ok=True)
         with open(LOGS / "verdicts.jsonl", "a") as f:
@@ -445,7 +610,10 @@ def format_verdict(v, cfg, flat_by=None):
     t, lane = v["ticker"], v["lane"]
     k = v.get("ticket")
     fails = [c["name"] for c in v["verifier"].get("checks", []) if not c.get("pass")]
-    if v["verdict"] == "GO" and k:
+    if v["verdict"] == "GO" and go_off(cfg):
+        title = f"Test only: {t} {lane} {v['score']}/10 passes"
+        lines = ["GO alerts are switched off, so there's no ticket. Don't trade on this."]
+    elif v["verdict"] == "GO" and k:
         info = info_only(cfg, lane)
         title = (f"Info only: {t} {lane} {v['score']}/10, passes the rules (unproven)" if info else
                  f"GO: {t} {lane} {v['score']}/10, buy {k['shares']} @ {k['entry']:.2f}")
@@ -481,6 +649,14 @@ def format_verdict(v, cfg, flat_by=None):
     lines += [f"Flag: {f}" for f in v.get("problems", []) + n.get("red_flags", [])][:4]
     lines.append(f'Agents use Robinhood data. Second look: send "check {t} {lane}" to Claude.')
     return title, "\n".join(x for x in lines if x)
+
+
+def publish(cfg, v, title, body, send, **k):
+    """Send a verdict. A GO that really went out is recorded, because only those can be linked to a fill."""
+    sent = send(title, body, **k)
+    if sent and v["verdict"] == "GO" and v.get("ticket") and not go_off(cfg):
+        signals.mark_sent(v, LOGS / "sent.jsonl")
+    return sent
 
 
 # ---------- daily agents ----------
@@ -551,8 +727,8 @@ def main():
     now = dt.datetime.now(scanner.CT)
     import alerts
     if args.grade:
-        import live_grades
-        return print(json.dumps(live_grades.grade(cfg, args.grade[0].upper(), args.grade[1].lower(), now), indent=1, default=str))
+        grade = python_grade if args.grade[1].lower() in ("scalp", "pullback") else ap.error("--grade is for scalp or pullback")
+        return print(json.dumps(grade(cfg, args.grade[0].upper(), args.grade[1].lower(), now), indent=1, default=str))
     if args.review:
         v = review(cfg, args.review[0].upper(), args.review[1].lower(), "manual review", now)
         title, body = format_verdict(v, cfg)
@@ -561,7 +737,9 @@ def main():
     else:
         return ap.print_help()
     print(title + "\n" + body)
-    if args.push:
+    if args.push and args.review:
+        publish(cfg, v, title, body, lambda *x, **k: alerts.push(cfg, *x, **k), priority="default")
+    elif args.push:
         alerts.push(cfg, title, body, priority="default")
 
 

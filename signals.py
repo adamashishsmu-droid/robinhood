@@ -9,6 +9,7 @@ import functools
 import hashlib
 import json
 import logging
+import secrets
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -44,7 +45,7 @@ def commit():
 
 
 def new_id(ticker, lane, now):
-    return f"{now:%Y%m%d-%H%M%S}-{ticker}-{lane}"
+    return f"{now:%Y%m%d-%H%M%S}-{ticker}-{lane}-{secrets.token_hex(2)}"      # two in one second stay apart
 
 
 def record(cfg, ticker, lane, now, path=None, **fields):
@@ -62,23 +63,44 @@ def record(cfg, ticker, lane, now, path=None, **fields):
     return sid
 
 
-def recent_go(ticker, lane, now, path):
-    """The latest GO for this stock and lane sent in the last LINK_MINUTES, or None."""
-    best = None
+def _rows(path):
     try:
         lines = Path(path).read_text().splitlines()
     except OSError:
-        return None
+        return
     for ln in lines:
         try:
-            v = json.loads(ln)
-            sent = dt.datetime.fromisoformat(v.get("sent_at") or v["time"])
-            if v["ticker"] == ticker and v["lane"] == lane and v["verdict"] == "GO" and v.get("ticket") \
-                    and dt.timedelta(0) <= now - sent <= dt.timedelta(minutes=LINK_MINUTES):
-                best = v
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def mark_sent(v, path, at=None):
+    """Remember that this GO reached ntfy, and when."""
+    try:
+        with open(path, "a") as f:
+            f.write(json.dumps(dict(review_id=v["review_id"], sent_at=(at or dt.datetime.now().astimezone()).isoformat())) + "\n")
+    except (OSError, KeyError):
+        log.warning("couldn't record that a GO was sent")
+
+
+def recent_go(ticker, now, path, lane=None, minutes=LINK_MINUTES):
+    """The newest GO for this stock that reached the phone in the last `minutes`, or None.
+    path is verdicts.jsonl; the deliveries are in sent.jsonl next to it."""
+    sent = {r.get("review_id"): r.get("sent_at") for r in _rows(Path(path).with_name("sent.jsonl"))}
+    found = []
+    for v in _rows(path):
+        try:
+            if v["ticker"] == ticker and lane in (None, v["lane"]) and v["verdict"] == "GO" and v.get("ticket") \
+                    and v.get("review_id") in sent:
+                at = dt.datetime.fromisoformat(sent[v["review_id"]])
+                if dt.timedelta(0) <= now - at <= dt.timedelta(minutes=minutes):
+                    found.append((at, v))
         except (ValueError, KeyError, TypeError):
             continue
-    return best
+    return max(found, key=lambda x: x[0])[1] if found else None
 
 
 def plan_fields(v):

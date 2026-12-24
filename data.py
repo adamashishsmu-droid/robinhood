@@ -4,6 +4,7 @@ Yahoo's data is unofficial: it can lag a few seconds, occasionally miss a bar, o
 rate-limit heavy use. Quotes (bid/ask) are only fetched for tickers that already
 pass the chart checks, to keep requests low.
 """
+import datetime as dt
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
@@ -90,12 +91,16 @@ def get_quote(ticker):
     return bid, ask, last
 
 
-def vix_change():
-    """(VIX level, % change vs prior close) or (None, None)."""
+def vix_change(now=None):
+    """(VIX level, % change vs prior close) or (None, None), also when there's no reading for today yet
+    in market hours: yesterday's change would hide today's spike."""
+    now = now or dt.datetime.now(CT)
     try:
-        d = yf.download("^VIX", interval="1d", period="5d", progress=False, auto_adjust=False)
-        closes = d["Close"].squeeze().dropna()
+        closes = get_bars(["^VIX"], interval="1d", period="5d")["^VIX"]["close"]
         if len(closes) < 2:
+            return None, None
+        if now.weekday() < 5 and now.time() >= dt.time(8, 45) and closes.index[-1].date() < now.date():
+            log.warning("VIX: the last reading is from %s", closes.index[-1].date())
             return None, None
         return float(closes.iloc[-1]), float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100
     except Exception as e:

@@ -7,6 +7,7 @@ import pandas as pd
 
 import commands
 import scanner
+import signals
 
 CFG = scanner.load_cfg()
 NOW = dt.datetime(2026, 12, 22, 13, 20, tzinfo=scanner.CT)
@@ -99,10 +100,12 @@ def _desk(tmp_path, verdicts=()):
     c.positions_path = tmp_path / "positions.toml"
     c.verdicts_path = tmp_path / "verdicts.jsonl"
     c.verdicts_path.write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+    for v in verdicts:
+        signals.mark_sent(v, tmp_path / "sent.jsonl", dt.datetime.fromisoformat(v["time"]))
     return c, pushes
 
 
-GO = {"ticker": "SOXL", "lane": "scalp", "verdict": "GO", "time": "2026-12-22T13:37:01-06:00",
+GO = {"ticker": "SOXL", "lane": "scalp", "verdict": "GO", "time": "2026-12-22T13:10:01-06:00", "review_id": "r1",
       "ticket": {"shares": 75, "entry": 38.17, "stop": 37.51, "target": 38.63, "risk": 49.5}}
 
 

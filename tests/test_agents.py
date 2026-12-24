@@ -5,6 +5,8 @@ import agents
 import scanner
 
 CFG = scanner.load_cfg()
+HEARTBEAT = scanner.alerts.heartbeat           # conftest replaces it during tests
+CFG["alerts"]["go_pushes"] = True              # most tests are about GOs; the switch has its own test
 NOW = dt.datetime(2026, 12, 21, 11, 52, tzinfo=scanner.CT)
 EMPTY = {"position": [], "watch": []}
 
@@ -52,12 +54,14 @@ def graded(musts=True, score=8, **extra):
 def fake_runner(verdict="GO", musts=True, score=8):
     def run(prompt, tools, model, timeout, builtin=""):
         if "Re-grade" in prompt:
-            misses = [{"name": f"g{i}", "kind": "GRADE", "value": "", "pass": i >= 10 - score} for i in range(5)]
+            misses = [{"name": n, "kind": "GRADE", "value": "", "pass": i >= 10 - score}
+                      for i, n in enumerate(("RSI", "Support", "OBV", "Strength", "Market"))]
             return {"price": 111.43, "score": 10, "musts_pass": True, "entry": 111.47, "stop": 106.33, "target": 121.30,
-                    "checks": [{"name": "ADX", "kind": "MUST", "value": "25", "pass": musts}] + misses, "summary": "ok"}
+                    "checks": [{"name": n, "kind": "MUST", "value": "25", "pass": musts} for n in ("ADX", "SMA")] + misses, "summary": "ok"}
         if "News and catalyst" in prompt:
             assert "WebSearch" in tools and builtin == "WebSearch"
-            return {"catalyst": None, "earnings_date": "2027-01-26", "sentiment": "neutral", "red_flags": []}
+            return {"catalyst": "Investor day" if "(catalyst lane)" in prompt else None, "earnings_date": "2027-01-26",
+                    "sentiment": "neutral", "red_flags": [], "blocks": [], "news_source": "news feed"}
         assert tools == []                                               # orchestrator gets no tools
         return {"verdict": verdict, "score": score, "reason": "Passes all musts on Robinhood data."}
     return run
@@ -273,7 +277,8 @@ def test_ideas_job_one_push_and_marks_checked(tmp_path, monkeypatch):
     monkeypatch.setattr(scanner, "HERE", tmp_path)
     today = NOW.date()
     (logs / "brief_today.json").write_text(json.dumps({"date": today.isoformat(), "ideas": [{"ticker": "AMRZ", "why": "x"}]}))
-    (logs / "morning_today.json").write_text(json.dumps({"date": today.isoformat(), "names": ["CCL", "DG"]}))
+    (logs / "morning_today.json").write_text(json.dumps({"date": today.isoformat(), "names": ["AAA", "CCL", "DG"],
+                                                        "lane2": ["CCL 25.10: ADX 30", "DG 90.00: ADX 28"], "lane3": ["AAA 5.00: earnings"]}))
     checked = []
     monkeypatch.setattr(scanner.pos, "load", lambda: EMPTY | {"skip": [], "checked": []})
     monkeypatch.setattr(scanner.pos, "add_checked", lambda names, days, day: checked.extend(names))
@@ -308,8 +313,8 @@ def test_heartbeat_only_when_configured(monkeypatch):
     hits = []
     monkeypatch.setattr(scanner.alerts.urllib.request, "urlopen",
                         lambda url, timeout: hits.append(url) or type("R", (), {"read": lambda self: b""})())
-    assert scanner.alerts.heartbeat({}) is False
-    assert scanner.alerts.heartbeat({"heartbeat": {"url": "https://hc-ping.com/abc"}}) is True
+    assert HEARTBEAT({}) is False
+    assert HEARTBEAT({"heartbeat": {"url": "https://hc-ping.com/abc"}}) is True
     import time
     time.sleep(0.2)
     assert hits == ["https://hc-ping.com/abc"]

@@ -4,7 +4,7 @@ Commands (case doesn't matter):
     status              scanner health, market, MUU levels, agent reviews left
     scan                a fresh scalp scan, top setups with what failed
     check TICKER [LANE] full agent review (GO/NO + ticket), separate from the scanner's budget
-    bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from today's GO ticket
+    bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from a GO sent in the last 30 minutes
     sold TICKER PRICE              log the exit: P&L and R go to the journal and ledger
     skip TICKER [TICKER...] [DAYS] no new-setup alerts: scalp ETFs for today, others 7 days, or DAYS
     unskip TICKER [TICKER...]      bring it back early
@@ -17,6 +17,7 @@ and lives in local.toml ([commands] topic), which is never committed.
 """
 import datetime as dt
 import json
+import os
 import logging
 import re
 import secrets
@@ -89,7 +90,9 @@ def take_check(cfg, today, path=None):
         return False, used, limit
     p = Path(path or USAGE)
     p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps({"date": today.isoformat(), "count": used + 1}))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"date": today.isoformat(), "count": used + 1}))
+    os.replace(tmp, p)
     return True, used + 1, limit
 
 
@@ -98,7 +101,8 @@ class Commands:
 
     def __init__(self, scanner, now_fn, push):
         self.s, self.now_fn, self.push = scanner, now_fn, push
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()             # slow commands: one at a time, 15 s apart
+        self.records = threading.Lock()          # trade records: in order, never refused
         self.last = 0.0
         self.positions_path = self.verdicts_path = None      # tests point these at temp files
 
@@ -107,19 +111,22 @@ class Commands:
         if cmd is None:
             log.info("phone command ignored (%s): %r", args, (text or "")[:40])
             return
-        if not self.lock.acquire(blocking=False):
+        fast = cmd in ("bought", "sold", "skip", "unskip")      # never wait for a review or get turned away
+        lock = self.records if fast else self.lock
+        if not lock.acquire(blocking=fast):
             return self.push("Busy", "Still working on the last command. Try again in a minute.")
         try:
-            if time.monotonic() - self.last < 15:
-                return self.push("Slow down", "One command every 15 seconds.")
-            self.last = time.monotonic()
+            if not fast:
+                if self.last and time.monotonic() - self.last < 15:
+                    return self.push("Slow down", "One check, scan or status every 15 seconds.")
+                self.last = time.monotonic()
             log.info("phone command: %s %s", cmd, " ".join(str(a) for a in args if a is not None))
             getattr(self, "do_" + cmd)(*args)
         except Exception as e:
             log.exception("phone command %s failed", cmd)
             self.push(f"{cmd} failed", f"{type(e).__name__}: {e}"[:300])
         finally:
-            self.lock.release()
+            lock.release()
 
     def do_help(self):
         self.push("Desk commands", "status · scan · check TICKER [lane]\n"
@@ -152,7 +159,7 @@ class Commands:
                 lines.append(f"{p['ticker']} {last:.2f}: P&L {sc.money_str(pnl)} · {stop} · {tgt}")
         w = sc.windows(now, cfg)
         if w and cfg.get("agents", {}).get("enabled"):
-            win = (w["first_entry"], w["last_entry"])
+            win = sc.review_window(now, cfg)
             used = agents._usage(now.date())
             b = agents.budget(cfg, now, win)
             scalp_used = used["by_kind"].get("scalp", 0)
@@ -204,17 +211,21 @@ class Commands:
         cfg, now = self.s.cfg, self.now_fn()
         scalp_names = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
         lane = lane or ("scalp" if ticker in scalp_names else "pullback")
+        if lane == "earnings":
+            return self.push(f"No check for {ticker} earnings", "Lane 3 is a list only, so it has no GO or NO. "
+                             "Ask Claude to look at it instead. No check was used.")
         ok, used, limit = take_check(cfg, now.date())
         if not ok:
             return self.push(f"No phone checks left ({limit}/{limit})",
                              f'Send "check {ticker} {lane}" to Claude in VS Code instead.')
         self.push(f"Checking {ticker} {lane}…", f"Full agent review, about a minute. Phone check {used} of {limit} today.",
                   priority="low")
+        now = self.now_fn()                                    # the push above can take a while
         v = agents.review(cfg, ticker, lane, "requested from the phone", now, source="phone")
         w = sc.windows(now, cfg)
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
-        go = v["verdict"] == "GO" and not agents.info_only(cfg, lane)
-        self.push(title, body, priority="high" if go else "default")
+        go = v["verdict"] == "GO" and not agents.info_only(cfg, lane) and not agents.go_off(cfg)
+        agents.publish(cfg, v, title, body, self.push, priority="high" if go else "default")
 
     def do_bought(self, ticker, price, shares=None):
         import positions as pos
@@ -227,7 +238,12 @@ class Commands:
                                  "bought [stock] [price] [shares].")
             return self.push(f"Test OK: bought {shares} TEST @ {price:.2f}",
                              f"The shortcut works. Cost would be ${shares * price:,.2f}. Nothing was saved.")
-        go = todays_go(ticker, now.date(), self.verdicts_path)
+        vpath = self.verdicts_path or HERE / "logs" / "verdicts.jsonl"
+        go = signals.recent_go(ticker, now, vpath)
+        # a swing's levels hold all day, so an older GO still gives the lane, stop and target (not the share count)
+        today = now.hour * 60 + now.minute
+        old = None if go else next((v for v in (signals.recent_go(ticker, now, vpath, lane, today)
+                                                for lane in ("catalyst", "pullback")) if v), None)
         scalp_names = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
         notes = []
         if go:
@@ -238,12 +254,17 @@ class Commands:
             target = round(price * (1 + cfg["scalp"]["target_pct"] / 100), 2) if lane == "scalp" else float(k["target"])
             if price > k["entry"] * 1.005:
                 notes.append(f"Fill {price:.2f} is above the ticket's {k['entry']:.2f} limit.")
+        elif old and shares:
+            k, lane = old["ticket"], old["lane"]
+            stop, target = float(k["stop"]), float(k["target"])
+            notes.append(f"Stop and target are from today's earlier {lane} GO. Check the share count against your risk.")
         else:
             lane = "scalp" if ticker in scalp_names else "pullback"
             stop = target = 0.0
-            notes.append(f"No GO ticket for {ticker} today, so no stop/target was set: add them on the dashboard.")
+            notes.append(f"No GO for {ticker} in the last {signals.LINK_MINUTES} minutes, so no stop/target was set: "
+                         "add them on the dashboard.")
             if not shares:
-                return self.push(f"Not logged: {ticker}", f"No GO ticket today to take the share count from. "
+                return self.push(f"Not logged: {ticker}", f"No GO in the last {signals.LINK_MINUTES} minutes to take the share count from. "
                                  f"Send the price, a space, then shares, e.g. {price:.2f} 50.")
         if stop >= price:
             notes.append(f"Stop {stop:.2f} is at or above the fill: check it on Fidelity.")
@@ -256,7 +277,7 @@ class Commands:
         pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), **self.pos_kw())
         new = next(p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker)
         if new.get("signal") == "own":
-            notes.append(f"No {lane} GO in the last {signals.LINK_MINUTES} minutes, so it's logged as your own idea.")
+            notes.append("Logged as your own idea.")
         elif new.get("plan_ask"):
             notes.append(f"Linked to its GO. Fill vs the ask then: {(price - new['plan_ask']) * 100:+.0f}c.")
         risk = (price - stop) * shares if 0 < stop < price else None
@@ -268,7 +289,6 @@ class Commands:
             lines.append(f"OCO on Fidelity: target {target:.2f} / stop {stop:.2f} (plain stop)."
                          + (f" Flat by {sc.clock(sc.windows(now, cfg)['flat'])} CT." if lane == "scalp" and sc.windows(now, cfg) else ""))
         self.push(f"Logged: bought {shares} {ticker} @ {price:.2f} ({lane})", "\n".join(lines + notes))
-
 
     def do_sold(self, ticker, price):
         import positions as pos
@@ -317,25 +337,6 @@ class Commands:
 
     def pos_kw(self):
         return {"path": self.positions_path} if self.positions_path else {}
-
-
-def todays_go(ticker, today, path=None):
-    """The latest GO verdict for ticker today (logs/verdicts.jsonl), or None."""
-    path = Path(path or HERE / "logs" / "verdicts.jsonl")
-    best = None
-    try:
-        for ln in path.read_text().splitlines():
-            try:
-                v = json.loads(ln)
-            except ValueError:
-                continue
-            if v.get("ticker") == ticker and v.get("verdict") == "GO" and v.get("ticket") \
-                    and str(v.get("time", "")).startswith(today.isoformat()):
-                best = v
-    except OSError:
-        pass
-    return best
-
 
 
 def listen(cfg, handle, stop=None, opener=None, sleep=time.sleep):

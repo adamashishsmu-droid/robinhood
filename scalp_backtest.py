@@ -1,17 +1,22 @@
 """Backtest lane 1 (scalp) on saved 5-minute bars, with the scanner's own checks and ticket math.
 
-Every bar from 8:45 to 2:05 gets a record: its checks, score and what a trade there would have
-made. A rule set is then a filter over those records, so the live rules and a naive baseline
+Every bar in the entry window (earlier on half days) gets a record: its checks, score and what a
+trade there would have made. A rule set is then a filter over those records, so the live rules and a naive baseline
 are compared on the same bars. This is the cleaned-up version of the Dec 22, 2026 test.
 
-- Entry: next bar, at its open or the ticket price if lower; skipped if the bar never gets there.
-- Exit: stop or target (both in one bar counts as the stop), else the close of the 2:20 bar.
-- One trade per ticker at a time. Costs: cents per share, round trip.
+- Entry: next bar, at its open or the ticket price if lower; skipped if the bar never gets there, or if
+  the next 5 minutes had no trades. None in the quiet time before a CPI, jobs or Fed release.
+- Exit: stop or target (both in one bar counts as the stop), else the close at the flat time. The first
+  bar can't win unless it opened at the ticket price or lower: its high may have come before the fill.
+- One trade per ticker at a time. Costs: cents per share, round trip, over that trade's own stop distance.
 - Ranges resample whole days, because trades on the same day move together.
 
 The checks, score and stop come from rules.grade, which the live reviews use too. What it can't
-show: real spreads and fills, and news. Early-close days use the normal exit time. The current rules were
-chosen on Oct 1 to Dec 22, 2026, so only later days are a fair test of them.
+show: real spreads and fills, and news. The current rules were chosen on Oct 1 to Dec 22, 2026, so only
+later days are a fair test of them.
+
+This is method 2 (Dec 23, 2026). Records saved before it have no "risk" column and are still worked out
+the old way, so the original test reproduces; TRIAL.md lists what changed.
 
     python3 scalp_backtest.py                     # all saved bars (archive/bars_5m)
     python3 scalp_backtest.py --since 2026-12-23  # only days the rules weren't chosen on
@@ -34,9 +39,12 @@ import rules
 
 HERE = Path(__file__).resolve().parent
 WINDOW = 150                      # bars each check sees (about 2 days), as in the original test
-FIRST, LAST, EXIT = (8, 45), (14, 5), (14, 20)
+EXIT = (14, 20)                   # start of the last bar held on a normal day
+METHOD = 2
+BAR = dt.timedelta(minutes=5)
 MIN_DAYS = 10                     # fewer days than this can't support a range
-RECORD_COLS = ["ticker", "time", "market", "score", "vwap_ok", "ema_ok", "adx_ok", "price", "r", "why", "exit_time"]
+RECORD_COLS = ["ticker", "time", "market", "score", "vwap_ok", "ema_ok", "adx_ok", "price", "r", "why", "exit_time",
+               "risk"]            # entry minus stop, in dollars a share
 
 
 def sides(cfg):
@@ -63,14 +71,16 @@ def play(future, entry, stop, target, exit_at=EXIT):
     if future.empty or future["low"].iloc[0] > entry:
         return None
     fill = min(entry, float(future["open"].iloc[0]))
+    if fill <= stop:                          # opened under the stop: out again at once
+        return 0.0, "stop", future.index[0]
     out = None
     for j, (ts, bar) in enumerate(future.iterrows()):
         if (ts.hour, ts.minute) > exit_at:
             break
         if bar["low"] <= stop:
-            out = (min(stop, float(bar["open"])) if j else stop, "stop", ts)
+            out = (min(stop, float(bar["open"])), "stop", ts)
             break
-        if bar["high"] >= target:
+        if bar["high"] >= target and (j or bar["open"] <= entry):
             out = (target, "target", ts)
             break
         out = (float(bar["close"]), "flat", ts)
@@ -78,13 +88,18 @@ def play(future, entry, stop, target, exit_at=EXIT):
 
 
 def ticker_records(args):
+    import scanner
     ticker, side, b, market, cfg = args
-    out = []
+    out, hours = [], {}
     for i in range(WINDOW, len(b) - 1):
         ts = b.index[i]
-        if not FIRST <= (ts.hour, ts.minute) <= LAST:
+        now = ts + BAR
+        if ts.date() not in hours:
+            hours[ts.date()] = scanner.windows(ts, cfg)
+        w = hours[ts.date()]
+        if not w or not w["first_entry"] <= ts <= w["last_entry"] - BAR or b.index[i + 1] != now \
+                or scanner.in_event_quiet(now, cfg):
             continue
-        now = ts + pd.Timedelta(minutes=5)
         mk = market.get(ts, "unknown")
         price = float(b["close"].iloc[i])
         r = rules.grade(ticker, side, b.iloc[i - WINDOW + 1:i + 1], now, cfg, price - 0.01, price, mk)
@@ -92,9 +107,11 @@ def ticker_records(args):
             continue
         musts = {n: bool(ok) for n, ok, _ in r.musts}
         future = b.iloc[i + 1:i + 100]
-        res = play(future[future.index.date == ts.date()], r.ticket["entry"], r.ticket["stop"], r.ticket["target"])
+        k, last = r.ticket, w["flat"] - BAR
+        res = play(future[future.index.date == ts.date()], k["entry"], k["stop"], k["target"], (last.hour, last.minute))
         if res:
-            out.append((ticker, ts, mk, r.score, musts["VWAP"], musts["EMA"], musts["ADX"], r.price, *res))
+            out.append((ticker, ts, mk, r.score, musts["VWAP"], musts["EMA"], musts["ADX"], r.price, *res,
+                        k["entry"] - k["stop"]))
     return out
 
 
@@ -126,7 +143,8 @@ def rule_sets(cfg):
         return r.vwap_ok and r.ema_ok and r.adx_ok and aligned(r)
 
     def live(r):
-        return musts(r) and r.score >= rules.needed_score(r.time, cfg, ticker=r.ticker)
+        decided = r.time + BAR if hasattr(r, "risk") else r.time       # the bar has to finish first
+        return musts(r) and r.score >= rules.needed_score(decided, cfg, ticker=r.ticker)
     return {"live rules": live,
             "live rules, bull ETFs only": lambda r: side[r.ticker] == "bull" and live(r),
             "MUSTs only, score ignored": musts,
@@ -151,11 +169,24 @@ def stop_fractions(records, target_pct):
     return (target_pct / 100 / hit["r"]).groupby(hit["ticker"]).median().to_dict()
 
 
+def after_costs(t, cents, fracs):
+    """R after costs, or None for an old record whose stop size can't be worked out."""
+    if hasattr(t, "risk"):
+        return t.r - cents / 100 / t.risk
+    return t.r - cents / 100 / (fracs[t.ticker] * t.price) if t.ticker in fracs else None
+
+
+def between(records, since=None, until=None):
+    day = records["time"].dt.date
+    return records[(day >= (since or dt.date.min)) & (day <= (until or dt.date.max))]
+
+
 def stats(trades, cents, fracs, draws=2000, seed=1):
     days = collections.defaultdict(list)
     for t in trades:
-        if t.ticker in fracs:
-            days[t.time.date()].append(t.r - cents / 100 / (fracs[t.ticker] * t.price))
+        r = after_costs(t, cents, fracs)
+        if r is not None:
+            days[t.time.date()].append(r)
     if not days:
         return dict(n=0, days=0, avg_r=None, low=None, high=None)
     sums = [(sum(v), len(v)) for v in days.values()]
@@ -172,17 +203,17 @@ def stats(trades, cents, fracs, draws=2000, seed=1):
     return dict(out, low=round(cuts[0], 4), high=round(cuts[-1], 4))
 
 
-def edge(records, cfg, cents, since=None, draws=2000, seed=1):
+def edge(records, cfg, cents, since=None, until=None, draws=2000, seed=1):
     """Live rules minus the baseline, resampling the same days for both."""
     fracs = stop_fractions(records, cfg["scalp"]["target_pct"])
-    if since:
-        records = records[records["time"].dt.date >= since]
+    records = between(records, since, until)
     sets, days = rule_sets(cfg), collections.defaultdict(lambda: [0.0, 0, 0.0, 0])
     for k, name in ((0, "live rules"), (2, "baseline: any bar, with the market")):
         for t in pick(records, sets[name]):
-            if t.ticker in fracs:
+            r = after_costs(t, cents, fracs)
+            if r is not None:
                 d = days[t.time.date()]
-                d[k] += t.r - cents / 100 / (fracs[t.ticker] * t.price)
+                d[k] += r
                 d[k + 1] += 1
     rows = list(days.values())
     gap = lambda s: sum(d[0] for d in s) / sum(d[1] for d in s) - sum(d[2] for d in s) / sum(d[3] for d in s)
@@ -197,12 +228,11 @@ def edge(records, cfg, cents, since=None, draws=2000, seed=1):
     return out
 
 
-def summarize(records, cfg, cents=(0, 1, 2), since=None):
-    # Stop sizes come from every record: a short period may have no winner for some ticker, and
+def summarize(records, cfg, cents=(0, 1, 2), since=None, until=None):
+    # For old records, stop sizes come from every record: a short period may have no winner for some ticker, and
     # leaving that ticker out would drop only losing trades.
     fracs = stop_fractions(records, cfg["scalp"]["target_pct"])
-    if since:
-        records = records[records["time"].dt.date >= since]
+    records = between(records, since, until)
     out = {}
     for name, keep in rule_sets(cfg).items():
         trades = pick(records, keep)
@@ -227,6 +257,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--records", help="reuse a saved records file instead of building from bars")
     ap.add_argument("--since", type=dt.date.fromisoformat, help="only trades from this day on")
+    ap.add_argument("--until", type=dt.date.fromisoformat, help="only trades up to and including this day")
     args = ap.parse_args()
     cfg = tomllib.loads((HERE / "config.toml").read_text())      # never local.toml: runs save their settings
     if args.records:
@@ -236,13 +267,13 @@ def main():
         if not bars:
             ap.exit(1, "No saved bars yet: run python3 research_store.py\n")
         records = build_records(bars, cfg)
-    used = records[records["time"].dt.date >= args.since] if args.since else records
+    used = between(records, args.since, args.until)
     if used.empty:
         ap.exit(1, "No trades to test in that period yet.\n")
     result = dict(start=str(used["time"].min().date()), end=str(used["time"].max().date()),
-                  records=len(used), summary=summarize(records, cfg, since=args.since))
+                  records=len(used), summary=summarize(records, cfg, since=args.since, until=args.until))
     settings = dict(scalp=cfg["scalp"], tickers=cfg["tickers"], market=cfg["market"],
-                    source=args.records or "archive/bars_5m", since=args.since)
+                    source=args.records or "archive/bars_5m", since=args.since, until=args.until, method=METHOD if "risk" in records else 1)
     path = store.save_run("scalp", result, settings, store.fingerprint(files))
     if not args.records:
         records.assign(time=[t.isoformat() for t in records["time"]],

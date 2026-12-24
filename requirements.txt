@@ -1,3 +1,5 @@
-yfinance>=0.2.50
-pandas>=2.0
-pytest>=8.0
+# The exact versions the tests pass with. To move one: change it here, install it, run python3 verify.py.
+numpy==2.5.5
+pandas==3.1.2
+pytest==9.2.0
+yfinance==1.9.0

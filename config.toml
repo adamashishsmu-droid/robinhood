@@ -13,6 +13,9 @@ repeat_minutes = 30              # don't re-alert the same ticker within this wi
 #             (looser first pass, because Yahoo's volume/VWAP can't be trusted).
 # "ticket":   pushes are full buy tickets (only with a reliable data source).
 mode = "heads_up"
+# The master switch for GO alerts. false: reviews still run and are saved, but every push says "Test only"
+# and has no ticket. true: a GO comes with the exact ticket.
+go_pushes = false
 # Lane 4 pullbacks failed a test on stocks outside the list below, so they are info only: listed on the
 # dashboard, no review and no buy push. true turns the GO pushes back on.
 pullback_go = false
@@ -27,6 +30,7 @@ scan_every_minutes = 5
 closed_days = ["2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26",
                "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"]
 [schedule.early_close]           # date = close time CT
+"2026-11-27" = "12:00"           # past, but the backtest needs it
 "2026-12-24" = "12:00"
 "2027-11-26" = "12:00"
 
@@ -163,12 +167,3 @@ model = "sonnet"                 # verifier + orchestrator
 news_model = "haiku"             # news/catalyst + evening review
 timeout_seconds = 240
 brief_at = "08:35"
-
-[claude]
-# Optional: when a ticket fires, ask Claude Code (on your subscription, no API bill)
-# to check news/catalysts and reply TAKE or SKIP, and to look for catalysts on the
-# morning lane 2 list. Needs the `claude` CLI installed
-# and logged in on this computer. Uses your plan's usage allowance.
-enabled = false
-command = ["claude", "-p"]
-timeout_seconds = 120

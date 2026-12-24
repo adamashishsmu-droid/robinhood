@@ -4,8 +4,9 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 
 ## Market check (every lane, first)
 - SPY and QQQ above VWAP and their 9 EMA (5-min) = risk-on. Both below = longs graded down 1.
-- VIX up more than 8% on the day = half size.
+- VIX up more than 8% on the day = half size. No VIX reading = no scalp.
 - No new entries in the 15 min before a scheduled release (CPI, jobs, Fed).
+- News must be checked. No news source reached, a trading halt or a share offering = NO.
 
 ## Lane 1: Scalp (day trade, 5-min bars)
 - MUST: price above VWAP and no more than 5% above it.
@@ -22,6 +23,7 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - Score: 7/10 to trade; after 1:00 CT 8/10; NVDL, TSLL, TSLQ, MSTU and ERY need 9/10 all day.
 - Buying: only when the spread is 1 cent at that moment; use the limit price, don't chase. No fill in about a minute: let it go.
 - Timing: no entries in the first 15 min or after 2:10; flat by 2:25.
+- Loss limit: no more scalps for the day once they have lost $100 (closed trades).
 
 ## Lane 2: Catalyst swing (about 1 week)
 - MUST: a named catalyst within about a week, and no earnings before the exit.
@@ -61,7 +63,7 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 
 ## Across all lanes
 - Plain stop orders only (stop market), never stop-limit.
-- Lanes 2 + 4 together: no more than $600 open risk.
+- Lanes 2 + 4 together: no more than $600 open risk, counting today's GOs you haven't bought or skipped.
 - Never the same stock in two lanes.
 - You place every order yourself on Fidelity. Check with Claude before buying.
 

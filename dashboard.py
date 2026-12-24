@@ -4,10 +4,12 @@
   python3 dashboard.py --setup         make the access key, find your Tailscale address, print links
   python3 dashboard.py --setup --url http://my-mac:8765   set the address by hand
   python3 dashboard.py --link          print the link to open on your phone
+  python3 dashboard.py --new-key       replace the access key (old links and signed-in phones stop working)
 
 It shows scanner status, positions with live P&L and today's move, today's alerts, the
 morning list, and buttons for --checked / --skip / --add / --close. It never places orders.
 Every request needs the access key from local.toml (the link sets it once, then a cookie).
+Changes are only accepted from the dashboard's own page, never from another website.
 """
 import argparse
 import datetime as dt
@@ -235,8 +237,7 @@ def agent_reviews_html(cfg, today, now=None):
     if not a.get("enabled"):
         return "<div class='card empty'>Agents are off (config.toml [agents] enabled).</div>"
     u = agents._usage(today)
-    w = scanner.windows(now, cfg) if now.date() == today else None
-    win = (w["first_entry"], w["last_entry"]) if w else None
+    win = scanner.review_window(now, cfg) if now.date() == today else None
     b = agents.budget(cfg, now, win)
     scalp_used = u["by_kind"].get("scalp", 0)
     nxt = agents.next_scalp_slot(cfg, scalp_used, win) if win else None
@@ -251,7 +252,8 @@ def agent_reviews_html(cfg, today, now=None):
         reviewed[(v["ticker"], v["lane"])] = max(reviewed.get((v["ticker"], v["lane"]), ""), v["time"])
     for v in reversed(verdicts):
         info = v.get("verdict") == "GO" and agents.info_only(cfg, v["lane"])
-        go = v.get("verdict") == "GO" and not info
+        test = v.get("verdict") == "GO" and not info and agents.go_off(cfg)
+        go = v.get("verdict") == "GO" and not info and not test
         rows = "".join(
             f"<tr><td><span class='tag {'must' if c.get('kind') == 'MUST' else 'grade'}'>{e(str(c.get('kind', '')))}</span></td>"
             f"<td>{e(str(c.get('name', '')))}</td><td>{e(str(c.get('value', '')))}</td>"
@@ -259,7 +261,7 @@ def agent_reviews_html(cfg, today, now=None):
             for c in v.get("verifier", {}).get("checks", []))
         n, k = v.get("news", {}), v.get("ticket")
         extra = []
-        if k:
+        if k and not test:
             extra.append(f"<b>Ticket:</b> {k['shares']} @ {k['entry']:.2f}, stop {k['stop']:.2f}, target {k['target']:.2f}, "
                          f"risk ${k['risk']:,.2f}")
         for label, key in (("Catalyst", "catalyst"), ("Earnings", "earnings_date"), ("News", "summary")):
@@ -267,7 +269,7 @@ def agent_reviews_html(cfg, today, now=None):
                 extra.append(f"<b>{label}:</b> {e(str(n[key]))}")
         extra += [f"<b>Flag:</b> {e(str(f))}" for f in v.get("problems", []) + n.get("red_flags", [])]
         cards.append(f"""<details class='alert k-{'go' if go else 'no'}'><summary>
-  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'NO'}</span>
+  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'TEST ONLY' if test else 'NO'}</span>
   <span class=a-title>{e(v['ticker'])} {e(v['lane'])} {v.get('score', '?')}/10 · {e(v.get('reason', '')[:140])}</span></summary>
   <div class=review>{'<div class=table-wrap><table class=ledger><tbody>' + rows + '</tbody></table></div>' if rows else ''}
   {''.join(f'<p class=sub>{x}</p>' for x in extra)}
@@ -345,7 +347,7 @@ def scorecard_html():
         for r in sorted(res.values(), key=lambda r: r["time"], reverse=True)[:12])
     return (f"<section class=card><div class=score-grid>{block('GO calls (avg R)', s['GO'], True)}"
             f"{block('NO calls, if taken (avg R)', s['NO'], False)}</div>"
-            "<p class=sub>Good agents: GOs above 0R, NOs below 0R. Replayed with the agents' own entry, stop and target.</p>"
+            "<p class=sub>Good agents: GOs above 0R, NOs below 0R. Replayed on market data, before costs; not your real trades.</p>"
             f"<div class=table-wrap><table class=ledger><thead><tr><th>When</th><th>Setup</th><th>Call</th><th>Result</th>"
             f"<th>R</th></tr></thead><tbody>{rows}</tbody></table></div></section>")
 
@@ -415,31 +417,47 @@ class App:
         self.today_fn = today_fn or dt.date.today
         self.token = cfg.get("dashboard", {}).get("token", "")
 
-    def authorized(self, query, cookies, client=None):
-        # requests from this Mac itself (your browser, VS Code's Simple Browser) don't need the key;
-        # anything coming over a network (your phone via Tailscale) does
-        if client in ("127.0.0.1", "::1"):
-            return True
-        given = query.get("k") or cookies.get("k") or ""
-        return bool(self.token) and hmac.compare_digest(given, self.token)
+    def _is_key(self, given):
+        return bool(self.token) and hmac.compare_digest((given or "").encode(), self.token.encode())
 
-    def handle(self, method, path, query, form, cookies, client=None):
-        """Returns (status, headers dict, body str)."""
+    def authorized(self, query, cookies, client=None, headers=None):
+        # requests from this Mac itself (your browser, VS Code's Simple Browser) don't need the key;
+        # anything coming over a network (your phone via Tailscale) does. A website that points its own
+        # name at this Mac also arrives from 127.0.0.1, but with that name as the Host.
+        host = urllib.parse.urlsplit("//" + (headers or {}).get("host", "localhost")).hostname
+        if client in ("127.0.0.1", "::1") and host in ("localhost", "127.0.0.1", "::1"):
+            return True
+        return self._is_key(query.get("k") or cookies.get("k"))
+
+    def handle(self, method, path, query, form, cookies, client=None, headers=None):
+        """Returns (status, headers dict, body str). headers: the request's, with lower-case names."""
+        headers = headers or {}
+        if method == "POST" and path == "/api/checked-morning" and query.get("t"):      # the button in the push
+            want = alerts.action_token(self.cfg, "checked-morning", self.today_fn())
+            if not want or not hmac.compare_digest(query["t"].encode(), want.encode()):
+                return 403, {"Content-Type": "text/plain"}, "That button has expired."
+            return 200, {"Content-Type": "text/plain; charset=utf-8"}, self.action("checked-morning", {})
+        origin = headers.get("origin")
+        if method == "POST" and (headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none") or
+                                 (origin and urllib.parse.urlsplit(origin).netloc != headers.get("host"))):
+            return 403, {"Content-Type": "text/plain"}, "Blocked: that came from another website."
         if path in ("/manifest.json",):
             return 200, {"Content-Type": "application/manifest+json"}, json.dumps(
                 {"name": "Trading desk", "short_name": "Desk", "display": "standalone", "start_url": "/",
                  "background_color": "#0f1115", "theme_color": "#0f1115"})
-        if not self.authorized(query, cookies, client):
+        if not self.authorized(query if method == "GET" else {}, cookies, client, headers):
             return 403, {"Content-Type": "text/html; charset=utf-8"}, (
                 "<meta name=viewport content='width=device-width'><p style='font:16px system-ui;padding:16px'>"
                 "Open the dashboard with the link from <code>python3 dashboard.py --link</code>.</p>")
         set_cookie = {}
-        if query.get("k") and self.token and hmac.compare_digest(query["k"], self.token):
+        if self._is_key(query.get("k")):
             set_cookie = {"Set-Cookie": f"k={self.token}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax"}
         if method == "GET" and path == "/":
             if query.get("k"):   # drop the key from the address bar once the cookie is set
                 return 303, {**set_cookie, "Location": "/"}, ""
-            return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, self.page(
+            return 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                         "Referrer-Policy": "same-origin",      # and no other site may show it inside its own page
+                         "Content-Security-Policy": "frame-ancestors 'self' vscode-webview: vscode-file:"}, self.page(
                 query.get("msg", ""))
         if method == "POST" and path.startswith("/api/"):
             try:
@@ -501,8 +519,8 @@ class App:
             pos.remove_watch(t, path=p)
             return f"Stopped watching {t}."
         if name == "test-alert":
-            alerts.push(self.cfg, "Dashboard test", "Tapping this should open the dashboard.", priority="default")
-            return "Test alert sent."
+            ok = alerts.push(self.cfg, "Dashboard test", "Tapping this should open the dashboard.", priority="default")
+            return "Test alert sent." if ok else "Error: the test alert didn't go out; see logs/dashboard.log"
         raise ValueError(f"unknown action {name}")
 
     # ----- HTML -----
@@ -660,8 +678,9 @@ class App:
                 ask = "check morning list: " + " ".join(mt["names"]) if mt else ""
             copy = (f"<button class=ghost onclick=\"event.preventDefault();copyText(this, {e(json.dumps(ask))})\">Copy for Claude</button>"
                     if ask else "")
+            lost = " <span class='tag must'>NEVER REACHED YOUR PHONE</span>" if a.get("sent") is False else ""
             al.append(f"""<details class='alert k-{kind.split()[0]}{' down' if 'down' in kind else ''}'><summary>
-  <span class=a-time>{e(a['time'][11:16])}</span><span class='a-kind'>{label}</span><span class=a-title>{e(a['title'])}</span>{copy}</summary>
+  <span class=a-time>{e(a['time'][11:16])}</span><span class='a-kind'>{label}</span><span class=a-title>{e(a['title'])}{lost}</span>{copy}</summary>
   <pre>{e(a['body'])}</pre></details>""")
         alerts_html = "".join(al) or "<div class='card empty'>No alerts yet today.</div>"
 
@@ -887,6 +906,10 @@ body{padding-left:12px;padding-right:12px} .top{margin:0 -12px 12px;padding:4px 
 
 
 # ---------- HTTP wrapper ----------
+def hide_key(line):
+    return re.sub(r"([?&](?:k|t)=)[^&\s\"]+", r"\1***", line)
+
+
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
         def _go(self, method):
@@ -894,7 +917,7 @@ def make_handler(app):
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
             form = {}
             if method == "POST":
-                n = min(int(self.headers.get("Content-Length") or 0), 100_000)
+                n = max(0, min(int(self.headers.get("Content-Length") or 0), 100_000))
                 form = {k: v[-1] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}
             cookies = {}
             for part in (self.headers.get("Cookie") or "").split(";"):
@@ -902,7 +925,8 @@ def make_handler(app):
                 if k:
                     cookies[k] = v
             try:
-                status, headers, body = app.handle(method, u.path, query, form, cookies, self.client_address[0])
+                status, headers, body = app.handle(method, u.path, query, form, cookies, self.client_address[0],
+                                                   {k.lower(): v for k, v in self.headers.items()})
             except Exception:
                 log.exception("dashboard error")
                 status, headers, body = 500, {"Content-Type": "text/plain"}, "Something went wrong; see logs/dashboard.log"
@@ -921,7 +945,7 @@ def make_handler(app):
             self._go("POST")
 
         def log_message(self, fmt, *args):
-            log.info("%s %s", self.address_string(), fmt % args)
+            log.info("%s %s", self.address_string(), hide_key(fmt % args))
     return Handler
 
 
@@ -934,10 +958,10 @@ def links(cfg):
     return out
 
 
-def setup(url=None):
+def setup(url=None, new_key=False):
     cfg = load_cfg()
     d = dict(cfg.get("dashboard", {}))
-    values = {"token": d.get("token") or secrets.token_urlsafe(18), "port": d.get("port", DEFAULT_PORT)}
+    values = {"token": (not new_key and d.get("token")) or secrets.token_urlsafe(18), "port": d.get("port", DEFAULT_PORT)}
     if url:
         values["url"] = url.rstrip("/")
     elif not d.get("url"):
@@ -950,6 +974,9 @@ def setup(url=None):
         print("Laptop-only dashboard (no Tailscale found). Phone access later: install Tailscale on the Mac and "
               "iPhone, sign in to both, then run:  python3 dashboard.py --setup")
     print("\n".join(links(cfg)))
+    if new_key:
+        print("\nNew key saved. Restart the dashboard to use it, then open the phone link above once:\n"
+              "  launchctl kickstart -k gui/$(id -u)/com.tradingdesk.dashboard")
 
 
 def main():
@@ -957,11 +984,12 @@ def main():
     ap.add_argument("--setup", action="store_true")
     ap.add_argument("--url", help="with --setup: the address your phone uses, e.g. http://my-mac:8765")
     ap.add_argument("--link", action="store_true")
+    ap.add_argument("--new-key", action="store_true")
     ap.add_argument("--open", action="store_true", help="open the dashboard in your browser")
     args = ap.parse_args()
     LOGS.mkdir(exist_ok=True)
-    if args.setup:
-        return setup(args.url)
+    if args.setup or args.new_key:
+        return setup(args.url, args.new_key)
     cfg = load_cfg()
     if not cfg.get("dashboard", {}).get("token"):
         sys.exit("No access key yet. Run:  python3 dashboard.py --setup")
@@ -977,7 +1005,7 @@ def main():
     server = ThreadingHTTPServer((host, port), make_handler(App(cfg)))
     log.info("dashboard on %s:%s (Ctrl+C to stop)", "all networks" if host == "0.0.0.0" else "this Mac only", port)
     for ln in links(cfg):
-        log.info(ln)
+        log.info(hide_key(ln))
     server.serve_forever()
 
 

@@ -84,10 +84,59 @@ def test_play_fills_and_exits():
     assert (r, why, at.strftime("%H:%M")) == (0.5, "flat", "14:20")
 
 
+def test_play_is_not_generous_on_the_first_bar():
+    # opened under the stop: out at the same price, not at a stop above the fill
+    assert sb.play(future([(98.5, 99.5, 98, 99)]), 100, 99, 102)[:2] == (0.0, "stop")
+    # opened over the ticket, high touched the target: the high may have come before the fill
+    assert sb.play(future([(100.5, 102.5, 99.8, 100.2)]), 100, 99, 102)[1] == "flat"
+    assert sb.play(future([(100.5, 102.5, 99.8, 100.2), (100, 102, 99.9, 101)]), 100, 99, 102)[:2] == (2.0, "target")
+
+
+def walk(days, n=78, seed=1):
+    rng = np.random.default_rng(seed)
+    idx = pd.DatetimeIndex([t for d in days for t in pd.date_range(f"{d} 08:30", periods=n, freq="5min", tz=CT)])
+    close = 50 + np.cumsum(rng.normal(0, 0.05, len(idx)))
+    return pd.DataFrame(dict(open=close, high=close + 0.1, low=close - 0.1, close=close, volume=1e5), index=idx)
+
+
+def test_backtest_keeps_the_same_hours_as_the_live_desk():
+    def times(day, b):
+        rows = sb.ticker_records(("TQQQ", "bull", b, {t: "risk_on" for t in b.index}, CFG))
+        return {r[1].strftime("%H:%M") for r in rows if str(r[1].date()) == day}, rows
+    normal, rows = times("2026-12-22", walk(["2026-12-18", "2026-12-21", "2026-12-22"]))
+    assert min(normal) == "08:45" and max(normal) == "14:05"
+    assert max(r[10].strftime("%H:%M") for r in rows) == "14:20" and all(0 < r[11] < 5 for r in rows)
+    half, rows = times("2026-12-24", walk(["2026-12-22", "2026-12-23", "2026-12-24"]))
+    assert max(half) == "11:05" and max(r[10].strftime("%H:%M") for r in rows if r[1].day == 24) == "11:20"
+    fed, _ = times("2027-01-27", walk(["2027-01-25", "2027-01-26", "2027-01-27"]))
+    assert "12:35" in fed and "12:40" not in fed and "12:50" not in fed and "12:55" in fed    # quiet 12:45 to 1:00
+    b = walk(["2026-12-18", "2026-12-21", "2026-12-22"])
+    gap, _ = times("2026-12-22", b.drop(pd.Timestamp("2026-12-22 10:05", tz=CT)))
+    assert "10:00" not in gap and "09:55" in gap                       # nothing traded in the next bar
+
+
+def test_each_trade_pays_costs_on_its_own_stop():
+    rows = pd.DataFrame([rec("TQQQ", "10:00"), (*rec("TQQQ", "11:00")[:-1], 0.10)], columns=sb.RECORD_COLS)
+    assert sb.stats(sb.pick(rows, lambda r: True), 1, {})["avg_r"] == pytest.approx(1 - (0.02 + 0.10) / 2)
+    old = rows.drop(columns="risk")                                    # records from before: the ticker's typical stop
+    assert sb.stats(sb.pick(old, lambda r: True), 1, {"TQQQ": 0.01})["avg_r"] == pytest.approx(0.98)
+
+
+def test_missing_bars_are_noticed():
+    want = store.tickers(CFG)
+    full = {t: walk(["2026-12-22", "2026-12-23"]) for t in want}
+    day = lambda n: dt.date(2026, 12, n)
+    assert store.missing(full, CFG, day(22), day(23)) == []
+    assert store.missing(full, CFG, day(22), day(26)) == ["2026-12-24: everything"]     # holiday and weekend are fine
+    assert store.missing(full, CFG, day(22), day(26), skip=[day(24)]) == []
+    full["TECS"] = full["TECS"].iloc[:-40]
+    assert store.missing(full, CFG, day(22), day(23)) == ["2026-12-23: TECS"]
+
+
 def rec(ticker, hhmm, market="risk_on", score=9, exit_hhmm=None, ok=True):
     t = pd.Timestamp(f"2026-12-22 {hhmm}", tz=CT)
     return (ticker, t, market, score, ok, True, True, 50.0, 1.0, "target",
-            pd.Timestamp(f"2026-12-22 {exit_hhmm or hhmm}", tz=CT))
+            pd.Timestamp(f"2026-12-22 {exit_hhmm or hhmm}", tz=CT), 0.5)
 
 
 def test_live_rule_set_follows_config_scores():
