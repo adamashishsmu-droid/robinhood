@@ -13,6 +13,7 @@ import indicators as ind
 import lane2
 import live_grades as lg
 import scanner
+import settings
 import signals
 import verify
 
@@ -146,7 +147,7 @@ def test_a_full_review_uses_the_python_grade(tmp_path, monkeypatch):
     def run(prompt, *a, **k):
         prompts.append(prompt)
         return ({"catalyst": "Investor day Dec 28", "earnings_date": "2027-02-10", "sentiment": "positive", "blocks": [],
-                 "news_source": "web search only"} if "News and catalyst" in prompt else {"verdict": "GO"})
+                 "news_source": "web search only", "catalyst_date": "2026-12-28", "catalyst_source": "Company site", "checked": dict(halt="clear", offering="clear", release="clear", earnings="clear")} if "News and catalyst" in prompt else {"verdict": "GO"})
     v = agents.review(CFG, "ACME", "catalyst", "morning idea: investor day", NOW, runner=run, book={"position": [], "watch": []})
     assert len(prompts) == 2 and "a lead to check, not proof): morning idea: investor day" in prompts[0]
     assert v["score"] == 10 - sum(c["kind"] == "GRADE" and not c["pass"] for c in v["verifier"]["checks"])
@@ -160,19 +161,19 @@ def test_a_full_review_uses_the_python_grade(tmp_path, monkeypatch):
 def test_review_version_moves_with_the_review_step_only():
     a = signals.review_version(CFG)
     cfg = copy.deepcopy(CFG)
-    cfg["calendar"]["events"].append("2027-03-17 13:00")
+    cfg["scalp"]["min_score"] = 8                          # a scalp rule moves the rule version instead
     assert signals.review_version(cfg) == a
     cfg["schedule"]["last_entry_minutes_before_close"] = 30
     assert signals.review_version(cfg) != a
 
 
 def test_settings_mistakes_are_caught():
-    assert verify.settings_problems(CFG) == []
+    assert settings.problems(CFG) == []
     cfg = copy.deepcopy(CFG)
     cfg["schedule"]["closed_days"].append("Dec 25")
     cfg["tickers"]["bull"].append("NEW")
     cfg["scalp"]["max_risk"] = 0
-    assert len(verify.settings_problems(cfg)) == 3
+    assert len(settings.problems(cfg)) == 3
 
 
 def test_yesterdays_vix_does_not_size_an_8_40_idea(monkeypatch):

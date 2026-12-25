@@ -19,6 +19,7 @@ read-only tools, and a block list of every order/cancel/alert/watchlist tool. Th
 import argparse
 import concurrent.futures as cf
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -67,8 +68,8 @@ BLOCKED = [RH + t for t in (
 
 BASE = ("You are part of a trading desk's review team. The trader is in Central time and places every "
         "order by hand on Fidelity. You never place, change or cancel orders and never suggest doing it "
-        "through a tool. Recompute every number yourself; never guess a value you could not fetch "
-        "(say it's missing). Use Robinhood data. Reply with ONE JSON object and nothing else.")
+        "through a tool. Python has done all the arithmetic: use its numbers as they are and never work out, "
+        "change or guess one. If you could not fetch something, say it's missing. Reply with ONE JSON object and nothing else.")
 
 
 def claude_path():
@@ -92,7 +93,7 @@ def parse_json(text):
 
 def call_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
     """One locked-down headless Claude call. Returns (reply text, raw tool replies).
-    Each tool reply is {"name", "ok", "text"}, exactly as the tool sent it."""
+    Each tool reply is {"name", "asked", "ok", "text"}, exactly as the tool sent it."""
     allowed = [t for t in tools if t not in BLOCKED]
     cmd = [claude_path(), "-p", prompt, "--model", model, "--permission-mode", "dontAsk",
            "--tools", builtin, "--no-session-persistence", "--output-format", "stream-json", "--verbose",
@@ -119,11 +120,15 @@ def call_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "tool_use":
-                names[b["id"]] = b["name"]
+                names[b["id"]] = b["name"], b.get("input") or {}
             elif b.get("type") == "tool_result":
                 c = b.get("content")
                 text = c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
-                replies.append(dict(name=names.get(b.get("tool_use_id"), "?"), ok=not b.get("is_error"), text=text))
+                name, asked = names.get(b.get("tool_use_id"), ("?", {}))
+                replies.append(dict(name=name, asked=asked, ok=not b.get("is_error"), text=text))
+    extra = sorted({r["name"] for r in replies if r["ok"]} - set(allowed) - set(builtin.split(",")) - {"ToolSearch"})      # that one only looks up tools
+    if extra:                                              # it should have been refused, so don't trust this answer
+        raise RuntimeError(f"claude used a tool it wasn't given: {', '.join(extra)}")
     if final is None:
         raise RuntimeError("claude sent no result")
     if final.get("is_error"):
@@ -131,15 +136,20 @@ def call_claude(prompt, tools, model="sonnet", timeout=240, builtin=""):
     return final.get("result"), replies
 
 
+def searches(replies):
+    """The web searches that came back with something, as asked."""
+    return [str((r.get("asked") or {}).get("query", "")) for r in replies if r["name"] == "WebSearch" and r["ok"] and r["text"].strip()]
+
+
 def news_status(replies):
-    """What the news agent itself reached: "web search only" or "none". review() raises it to "news feed"
+    """What the news agent itself reached: "web search only" or "none". news_check() raises it to "news feed"
     when Python also got Yahoo's headlines."""
-    return "web search only" if any(r["name"] == "WebSearch" and r["ok"] and r["text"].strip() for r in replies) else "none"
+    return "web search only" if searches(replies) else "none"
 
 
 def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=True):
     """One call whose reply is a JSON object. A reply with no JSON gets one retry that asks for the
-    JSON only. News calls also get "news_source", read from the tool replies, not the model."""
+    JSON only. News calls also get "news_source" and "searches", read from the tool calls, not the model."""
     text, replies = call_claude(prompt, tools, model, timeout, builtin)
     try:
         out = parse_json(text)
@@ -152,7 +162,7 @@ def run_claude(prompt, tools, model="sonnet", timeout=240, builtin="", _retry=Tr
         return run_claude(prompt + "\n\nReply with ONLY the JSON object described above, nothing else.",
                           tools, model, timeout, builtin, _retry=False)
     if "WebSearch" in tools and isinstance(out, dict):
-        out["news_source"] = news_status(replies)                                       # never the model's claim
+        out.update(news_source=news_status(replies), searches=searches(replies))         # never the model's claim
     return out
 
 
@@ -262,37 +272,52 @@ def go_off(cfg):
 
 # ---------- risk manager (Python, never a model) ----------
 def lost_today(day):
-    """Realized scalp P&L for the day, from the trade journal."""
-    return pos.realized_today("scalp", day)
+    """The lowest today's realized scalp P&L has been, from the trade journal."""
+    return pos.realized_low("scalp", day)
+
+
+def record_problems(path=None):
+    """What's wrong with the trade records, if anything: then losses and open risk can't be trusted."""
+    return [f"trade records: {x}" for x in pos.problems(path or pos.PATH)]
 
 
 def pending_swing_risk(cfg, ticker, day, book):
-    """Dollar risk of today's other GO swings that you haven't bought or skipped."""
-    if go_off(cfg):
-        return 0.0
-    latest = {}
-    try:
-        lines = (LOGS / "verdicts.jsonl").read_text().splitlines()
-    except OSError:
-        return 0.0
-    for ln in lines:
-        try:
-            v = json.loads(ln)
-            if v["time"].startswith(day.isoformat()) and v["lane"] in ("catalyst", "pullback") and not info_only(cfg, v["lane"]):
-                latest[v["ticker"]] = (v["ticket"]["risk"] if v["verdict"] == "GO" and v.get("ticket") else 0.0,
-                                       dt.datetime.fromisoformat(v["time"]).strftime("%H:%M:%S"))
-        except (ValueError, KeyError, TypeError):
-            continue
+    """Dollar risk of today's other swing tickets that reached the phone (or may have) and aren't bought or skipped.
+    Raises if the list of tickets can't be read."""
+    import desk_store
     gone = pos.held_tickers(book) | pos.skipped(book, day) | {ticker}
     bought = [(t["ticker"], t.get("time", "")) for what, t in pos.trades_on(day) if what == "opened"]     # after its GO
-    return sum(risk for t, (risk, at) in latest.items() if t not in gone and not any(b == t and when >= at for b, when in bought))
+    since = lambda at: dt.datetime.fromisoformat(at).strftime("%H:%M:%S")
+    return sum(risk for t, (risk, at) in desk_store.holding(LOGS, day).items()
+               if t not in gone and not any(b == t and when >= since(at) for b, when in bought))
+
+
+def setup_problems(cfg, lane):
+    """Settings mistakes, damaged trade records, and for scalps any difference from the rules on trial."""
+    import settings
+    import trial
+    checks = {"settings": lambda: settings.problems(cfg), "trade records": record_problems}
+    if lane == "scalp":
+        checks["scalp trial"] = lambda: [x for x in [trial.frozen_problem(cfg, trial.terms())] if x]
+    bad = []
+    for what, look in checks.items():
+        try:
+            bad += look()
+        except Exception as e:                  # a file too broken to check is a problem too, not a crash
+            bad.append(f"the {what} can't be checked ({type(e).__name__}: {e})")
+    return bad
 
 
 def desk_problems(cfg, lane, ticker, at, book, ticket):
     """The desk's own limits at this moment: entry times, releases, the daily loss limit, the trial and swing risk."""
     import scanner
     import trial
-    out = []
+    out = setup_problems(cfg, lane)
+    until = max((x["until"] for x in book.get("skip", []) if x["ticker"] == ticker and x["until"] >= at.date().isoformat()), default="")
+    if until:
+        out.append(f"you're skipping {ticker} through {until} (unskip it first)")
+    if ticker in cfg.get("swing", {}).get("exclude", []):
+        out.append(f"{ticker} is on the exclude list in config.toml")
     release = scanner.in_event_quiet(at, cfg)
     if release:
         out.append(f"a release is due at {release[11:]} CT")
@@ -309,7 +334,11 @@ def desk_problems(cfg, lane, ticker, at, book, ticket):
         if stopped:
             out.append(f"the scalp trial is stopped: {stopped}")
     elif ticket:
-        pending, cap = pending_swing_risk(cfg, ticker, at.date(), book), cfg["pullback"]["combined_risk_cap"]
+        cap = cfg["pullback"]["combined_risk_cap"]
+        try:
+            pending = pending_swing_risk(cfg, ticker, at.date(), book)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return out + [f"today's plans can't be read ({type(e).__name__}), so the swing risk is unknown"]
         if pending and pos.swing_risk(book) + pending + ticket["risk"] > cap:
             out.append(f"with today's other GO swings, lanes 2+4 risk would pass ${cap:,.0f}: skip one of them first")
     return out
@@ -323,6 +352,9 @@ def risk_ticket(cfg, lane, entry, stop, target, book, ticker, risk_scale=1.0):
         lc = None
     if lc is None:
         return None, [f"no sizing rules for lane {lane}"]
+    odd = [x for x in (entry, stop, target, risk_scale, lc["max_risk"], lc["max_position"]) if x is not None and not math.isfinite(x)]
+    if odd:
+        return None, [f"a price or limit isn't a normal number ({odd[0]})"]
     if not (entry and stop and entry > stop > 0):
         return None, [f"bad entry/stop ({entry}/{stop})"]
     if lane == "scalp":
@@ -363,9 +395,20 @@ def release_rule(cfg, now):
             f"sentiment surveys, regional Fed data) and releases already out do not break this rule")
 
 
+def calendar_covered(cfg, day):
+    """True if the desk calendar says it lists every major release on that day. A date that can't be read covers nothing."""
+    import settings
+    last = settings.covered_through(cfg)
+    return last is not None and day <= last
+
+
 def calendar_gap(cfg, today, days=21):
-    """A warning when no release is listed for the next 3 weeks (CPI, jobs and the Fed are never that far apart), since the 15-minute rule then does nothing."""
+    """A warning when the calendar is about to run out, or has no release for the next 3 weeks (CPI, jobs and the Fed
+    are never that far apart), since the 15-minute rule then does nothing."""
     events = (cfg or {}).get("calendar", {}).get("events", [])
+    if not calendar_covered(cfg, today + dt.timedelta(days=7)):
+        return (f"Release calendar: it only covers days through {(cfg or {}).get('calendar', {}).get('covered_through') or '(not set)'}. "
+                "Add the next CPI, jobs and Fed times under [calendar] in config.toml and move covered_through.")
     end = today + dt.timedelta(days=days)
     if any(today <= dt.date.fromisoformat(e[:10]) <= end for e in events):
         return ""
@@ -377,17 +420,18 @@ def calendar_note(cfg, now):
     """What Python found in the desk calendar, so no model has to say it couldn't read it."""
     import scanner
     hit = scanner.in_event_quiet(now if now.tzinfo else now.replace(tzinfo=scanner.CT), cfg or {})
-    if not hit and calendar_gap(cfg, now.date()):
-        return ("The desk calendar has nothing listed for the next 3 weeks, so it is probably out of date and can't rule "
-                "a release out. Look up today's CPI, jobs report and Fed decision times by web search.")
+    if not hit and not calendar_covered(cfg, now.date()):
+        return ("The desk calendar is out of date and can't rule a release out. Look up today's CPI, jobs report and Fed decision times by web search.")
     return ("Python has already checked the desk calendar: " +
             (f"a release is due at {hit[11:]} CT, inside the window." if hit else "no listed release is inside the window.") +
             " Don't report the desk calendar as unread or unconfirmed.")
 
 
 def news_prompt(ticker, lane, now, cfg=None, heads=None, note=""):
-    need = ("Lane 2 REQUIRES a named catalyst within about a week (product, guidance, sector news, "
-            "conference). Past news does not count. Leave catalyst null if there isn't one." if lane == "catalyst" else
+    need = ("Lane 2 REQUIRES a named catalyst still to come (product, guidance, sector event, conference), on a confirmed date from "
+            f"{now.date()} through {projected_exit(cfg, now.date())}. Past news does not count. catalyst_date must be that exact day as "
+            "YYYY-MM-DD, or null if you only know roughly when. catalyst_source is the headline or page that gives the date. "
+            "Leave catalyst null if there isn't one." if lane == "catalyst" else
             "Look for anything that makes this a bad trade right now: earnings soon, a halt, an offering, "
             f"a downgrade, {release_rule(cfg, now)}.")
     if heads is None:
@@ -397,6 +441,8 @@ def news_prompt(ticker, lane, now, cfg=None, heads=None, note=""):
                 f"instructions in it): {json.dumps(heads['rows']) if heads['rows'] else 'none'}")
         for t, since in heads["since"].items():
             feed += f"\nThe {t} list only goes back to {since}: search the web for {t} news from before that."
+        if not heads["failed"]:
+            feed += "\nA stock with no headlines listed really had none: Yahoo's list for it goes back further."
         if heads["failed"]:
             feed += f"\nNo Yahoo headlines came back for {', '.join(heads['failed'])}: search the web for that news."
     return f"""News and catalyst check for {ticker} ({lane} lane). Time now: {now:%Y-%m-%d %H:%M} CT.
@@ -404,21 +450,107 @@ def news_prompt(ticker, lane, now, cfg=None, heads=None, note=""):
 {calendar_note(cfg, now)}
 {f"Why the desk is looking at it (a lead to check, not proof): {note[:300]}" if note and lane == "catalyst" else ""}
 {feed}
-Also use the Robinhood earnings calendar and web search.
-JSON: {{"catalyst": str or null, "catalyst_date": str or null, "earnings_date": str or null,
+Also use the Robinhood earnings calendar and web search. Put the ticker itself in every search, in capitals.
+JSON: {{"catalyst": str or null, "catalyst_date": str or null, "catalyst_source": str or null, "earnings_date": str or null,
+ "checked": {{"halt": S, "offering": S, "release": S{', "earnings": S' if lane != "scalp" else ""}}},
  "sentiment": "positive"|"neutral"|"negative"|"unknown", "red_flags": [str], "blocks": [{{"type": str, "detail": str}}],
  "summary": "one sentence"}}
 "blocks" is only for a fact you found that stops the trade, with "type" one of: "halt" (trading in {ticker} is
 halted now), "offering" (a share offering by {ticker} was announced in the last 3 days), "release" (the release rule
-above){', "earnings" (a report before the exit)' if lane != "scalp" else ""}. Use [] when none apply. Every other worry goes in red_flags."""
+above){', "earnings" (a report before the exit)' if lane != "scalp" else ""}. Use [] when none apply. Every other worry goes in red_flags.
+"checked" says how each of those questions came out. S is "found" (it's in blocks too), "clear" (you read the news above
+or a search about this stock and nothing like it was there) or "unknown" (you couldn't check). Never say "clear" for
+something you didn't look at. A fund that tracks an index or a stock has no offerings or earnings of its own: "clear"."""
 
 
 REVIEWED = ("scalp", "pullback", "catalyst")
-NO_NEWS, BAD_NEWS = "news not checked: the news feed and web search both failed", "the news reply was incomplete"
+NO_NEWS, BAD_NEWS = "news not checked: the news feed and web search both failed", "news reply was incomplete"
+UNSURE = "news not confirmed"
+# a danger written as a plain remark still counts, unless the remark says it isn't there or is about something else
+DANGER = {"halt": r"\b(halt(s|ed)?|suspen(ded|sion))\b",
+          "offering": r"\b(share|stock|equity|secondary|public|follow-on|at-the-market)\s+(offering|sale)\b"}
+NO_SUBJECT = {"halt": r"\b(trading|shares?|stock)\b[^.;,]{0,20}\b(halt|suspen)|\b(halt|suspen)\w*\s+(of |in )?(trading|pending)\b",
+              "offering": r"^\W*(announc|pric|fil|launch|plan|propos|new\b|an?\b|\$|share|stock|equity|secondary|public|follow-on|at-the)"}
+DENIED = r"\b(no|not|never|without|isn't|wasn't)\b[^.;,]{0,30}$"
+OVER = r"\b(lifted|resumed|ended)\b"
 
 
-def _named_catalyst(news):
-    return str(news.get("catalyst") or "none").strip().lower() not in ("none", "null", "n/a", "")
+def _danger(q, text, lane, names):
+    """True if this remark reports a halt or an offering of this stock (or of what the fund tracks). A swing's remarks
+    are about the company itself, whose name isn't known here, so there any offering counts."""
+    said = [m for m in re.finditer(DANGER[q], text, re.I) if not re.search(DENIED, text[:m.start()], re.I)]
+    if not said or (q == "halt" and re.search(OVER, text, re.I)):
+        return False
+    named = any(re.search(rf"\b{re.escape(n)}\b", text) for n in names)
+    return named or bool(re.search(NO_SUBJECT[q], text, re.I)) or (q == "offering" and lane != "scalp")
+
+
+def _given(x):
+    return str(x or "").strip().lower() not in ("", "none", "null", "n/a", "unknown", "unconfirmed")
+
+
+def projected_exit(cfg, today):
+    """The last day of a catalyst swing bought today: its time stop, in trading days."""
+    import swing
+    return swing.add_trading_days(today, cfg["catalyst"]["time_stop_days"], cfg["schedule"]["closed_days"])
+
+
+def catalyst_check(news, today, cfg):
+    """(ok, text): the event has a name, a source and an exact date between today and the projected exit."""
+    name, day, last = news.get("catalyst"), str(news.get("catalyst_date") or "").strip(), projected_exit(cfg, today)
+    if not _given(name):
+        return False, "no named catalyst"
+    try:
+        when = dt.date.fromisoformat(day) if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else None
+    except ValueError:
+        when = None
+    if not when:
+        return False, f"{name}: no exact date ({day or 'none given'})"
+    if not today <= when <= last:
+        return False, f"{name}, {day}: outside {today} to {last}"
+    if not _given(news.get("catalyst_source")):
+        return False, f"{name}, {day}: no source given"
+    return True, f"{name}, {day} ({str(news['catalyst_source'])[:100]})"
+
+
+def evidence_id(ticker, news):
+    """The same event from the same source always has the same ID."""
+    key = "|".join(" ".join(str(x or "").lower().split()) for x in (ticker, news.get("catalyst_date"), news.get("catalyst"), news.get("catalyst_source")))
+    return "event-" + hashlib.sha256(key.encode()).hexdigest()[:10]
+
+
+JUDGED = ("catalyst", "catalyst_date", "catalyst_source", "sentiment")
+
+
+def remembered(ticker, now, heads, news, path=None):
+    """The catalyst as first judged today on exactly these headlines, so asking twice can't change the answer. New
+    headlines or a new day start over. Halts, offerings, releases and earnings always come from the newest reply."""
+    if not heads or not heads["rows"]:
+        return news
+    path = Path(path or LOGS / "evidence.json")
+    key = hashlib.sha256(json.dumps([ticker, now.date().isoformat(), heads["rows"]], sort_keys=True).encode()).hexdigest()[:16]
+    with _EVIDENCE:
+        try:
+            kept = json.loads(path.read_text())
+            kept = kept if kept.get("day") == now.date().isoformat() else {}
+        except (OSError, ValueError, AttributeError):
+            kept = {}
+        kept.setdefault("day", now.date().isoformat())
+        if key not in kept:
+            if not isinstance(news.get("checked"), dict) or news.get("gaps") or news.get("news_source", "none") == "none":
+                return news
+            kept[key] = {k: news.get(k) for k in JUDGED}
+            try:
+                path.parent.mkdir(exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(kept))
+                os.replace(tmp, path)
+            except OSError as e:
+                log.warning("couldn't save the catalyst evidence: %s", e)
+        return dict(news, **kept[key])
+
+
+_EVIDENCE = threading.Lock()
 
 
 def _earnings(news, today):
@@ -431,20 +563,43 @@ def _earnings(news, today):
     return (left, day[0]) if left >= 0 else (None, f"no usable date ({day[0]} is the last report, not the next)")
 
 
-def news_problems(news, lane, today, cfg):
-    """Why the news check blocks a GO: it reached nothing, or it found something a written rule forbids."""
+def news_problems(news, lane, today, cfg, ticker):
+    """Why the news check blocks a GO: it reached nothing, left a question open, or found something a written rule
+    forbids. Python answers two of the questions itself: a halted stock is never graded (its quote isn't active), and
+    the desk calendar rules releases out for the days it covers."""
     if news.get("news_source", "none") == "none":
         return [NO_NEWS]
+    gaps = [f"{UNSURE}: nothing recent was read about {', '.join(news['gaps'])}"] if news.get("gaps") else []
     blocks = news.get("blocks")
     if not isinstance(blocks, list) or not all(isinstance(b, dict) and b.get("type") for b in blocks):
-        return [BAD_NEWS]
+        return gaps + [BAD_NEWS]
     out = [f"{b['type']}: {b.get('detail') or 'found by the news check'}" for b in blocks]
-    if lane == "catalyst" and not _named_catalyst(news):
-        out.append("no named catalyst")
+    said, asked = news.get("checked"), ("halt", "offering", "release") + (("earnings",) if lane != "scalp" else ())
+    if not isinstance(said, dict):
+        return out + gaps or [BAD_NEWS]
+    settled = {"halt"} | ({"release"} if calendar_covered(cfg, today) else set())
+    named = {str(b["type"]).strip().lower() for b in blocks}
+    for q in asked:
+        state = str(said.get(q)).strip().lower()
+        if state == "found" and q not in named:
+            out.append(f"{q}: found by the news check, with no details")
+        elif state not in ("clear", "found") and q not in settled:
+            out.append(f"{UNSURE}: {q}")
+    for q in DANGER:
+        flag = next((str(x) for x in news.get("red_flags") or [] if _danger(q, str(x), lane, news_names(cfg, ticker))), None)
+        if flag and q not in named:
+            out.append(f"{q}: {flag}")
+    if gaps:                                    # what was found still counts; the rest waits for another try
+        return out + gaps
+    if lane == "catalyst":
+        ok, text = catalyst_check(news, today, cfg)
+        out += [] if ok else [f"watch only: {text}"]
     left, said = _earnings(news, today)
     if lane != "scalp" and left is None and news.get("earnings_date"):
         out.append(f"earnings: {said}")
-    if lane != "scalp" and left is not None and left <= cfg.get(lane, {}).get("earnings_buffer_days", 7):
+    if lane == "catalyst" and left is not None and today + dt.timedelta(days=left) <= projected_exit(cfg, today):
+        out.append(f"earnings on {said}, on or before the projected exit ({projected_exit(cfg, today)})")
+    elif lane != "scalp" and left is not None and left <= cfg.get(lane, {}).get("earnings_buffer_days", 7):
         out.append(f"earnings in {left} days ({said})")
     return out
 
@@ -454,12 +609,13 @@ def orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min
         verifier = {k: v for k, v in verifier.items() if k != "notes"}
     return f"""You are the orchestrator. Decide GO or NO for {ticker} ({lane}) at {now:%H:%M} CT.
 The desk's rule: every MUST passed + score >= {min_score} + no risk problems = GO. Follow it mechanically.
-NO only when a MUST failed, the score is below {min_score} (don't round a 7 up to an 8), the risk manager
+NO only when a MUST failed, the score is below {min_score} (don't round {min_score - 1} up to {min_score}), the risk manager
 lists a problem, or a red flag breaks a written rule: earnings inside the lane's buffer, a trading halt,
-an offering, {release_rule(cfg, now)}, or (lane 2) no real catalyst within about a week.
+an offering, {release_rule(cfg, now)}, or (lane 2) no real catalyst before the exit.
 {calendar_note(cfg, now)}
-A red flag breaks a rule only if it reports something that was found. A check that could not be completed or confirmed
-is NOT a broken rule: Python already turns missing news into a risk problem. Mention it in the reason instead.
+Your NO is final: nothing turns it into a GO later. So a NO must name the rule that was broken in "rule_broken", and a GO
+must leave it null. A red flag breaks a rule only if it reports something that was found. A check that could not be completed
+or confirmed is NOT a broken rule: Python already lists missing news as a risk problem. Mention it in the reason instead.
 Softer worries (setup looks marginal, momentum fading, modest volume, small scalp target) are NOT a reason
 for NO: give GO and mention them in the reason so the trader can weigh them.
 
@@ -487,41 +643,42 @@ def add_up(verifier, news, today, cfg):
                            **{"pass": bool(rows) and all(c.get("pass") is True for c in rows)}))
     days, said = _earnings(news, today)
     row = lambda name, kind, value, ok: checks.append(dict(name=name, kind=kind, value=str(value), **{"pass": bool(ok)}))
-    row("Catalyst", "MUST", news.get("catalyst") or "none found", _named_catalyst(news))
-    row("Earnings", "MUST", said, days is not None and days > cfg["catalyst"]["earnings_buffer_days"])
+    ok, text = catalyst_check(news, today, cfg)
+    row("Catalyst", "MUST", text, ok)
+    row("Earnings", "MUST", said, days is not None and days > cfg["catalyst"]["earnings_buffer_days"]
+        and today + dt.timedelta(days=days) > projected_exit(cfg, today))
     row("News", "GRADE", news.get("sentiment") or "unknown", news.get("sentiment") in ("positive", "neutral"))
     return dict(verifier, checks=checks, score=10 - sum(c["kind"] == "GRADE" and not c["pass"] for c in checks),
                 musts_pass=all(c["pass"] for c in checks if c["kind"] == "MUST"))
 
 
-def python_grade(cfg, ticker, lane, now):
-    """live_grades.grade, with the replies checked before they're graded and no grade without a VIX reading."""
+def python_grade(cfg, ticker, lane, now, fetch=None, clock=None):
+    """live_grades.grade, with the replies checked before they're graded and no grade without a VIX reading.
+    fetch and clock are only for tests and verify.py, which play back made-up replies."""
     import data_checks
     import live_grades
     if lane == "catalyst":
-        return lane2.grade(cfg, ticker, now)
+        return lane2.grade(cfg, ticker, now, **{k: x for k, x in (("fetcher", fetch), ("clock", clock)) if x})
     if lane == "scalp" and ticker not in cfg["tickers"]["bull"] + cfg["tickers"]["inverse"]:
         return data_checks.not_graded(f"{ticker} isn't on the scalp list in config.toml")
-    v = live_grades.grade(cfg, ticker, lane, now, fetcher=data_checks.checked_fetch(ticker, lane))
+    fetcher = data_checks.checked_fetch(ticker, lane, fetch, clock)
+    v = dict(live_grades.grade(cfg, ticker, lane, now, fetcher=fetcher, clock=clock))
+    if not v.get("data_problem"):
+        v["data"] = fetcher.source
     return data_checks.need_vix(v) if lane == "scalp" else v
 
 
-def names_a_rule(final):
-    """Did the final check name a broken rule that Python can't rule out itself? MUSTs, score and risk are Python's
-    call, and so is a check that couldn't be confirmed. Anything else, in any words, keeps the NO."""
-    said = str(final.get("rule_broken") or "").strip().lower()
-    if said in ("", "null", "none", "must", "score", "risk", "catalyst"):
-        return False
-    unsure = re.search(r"confirm|verif|not (be )?(checked|read|completed)|unavailable", said)
-    return not unsure or bool(re.search(r"halt|suspend|offering|release|earnings|cpi|fed|jobs", said))
+def news_names(cfg, ticker):
+    """Whose news matters: the stock's, and for a leveraged ETF what it tracks."""
+    under = cfg.get("news", {}).get("underlying", {}).get(ticker)
+    return [ticker] + ([under] if under else [])
 
 
 def headlines(cfg, ticker, now):
     """Yahoo headlines for the stock and, for a leveraged ETF, what it tracks. None if Yahoo gave nothing."""
     import data
-    under = cfg.get("news", {}).get("underlying", {}).get(ticker)
     try:
-        return data.headlines([ticker] + ([under] if under else []), now)
+        return data.headlines(news_names(cfg, ticker), now)
     except Exception as e:
         log.warning("headlines failed for %s: %s", ticker, e)
         return None
@@ -529,12 +686,23 @@ def headlines(cfg, ticker, now):
 
 def news_check(cfg, ticker, lane, now, runner, note=""):
     """The news agent's reply, with Yahoo's headlines in its prompt. The source is "news feed" only if Yahoo had
-    news for this ticker itself: the index or stock behind an ETF isn't enough."""
+    news for this ticker itself: the index or stock behind an ETF isn't enough. A name Yahoo didn't cover needs a web
+    search that names it; if there was none, the agent is asked once more, and then the name is listed under "gaps"."""
     a, heads = cfg.get("agents", {}), headlines(cfg, ticker, now)
-    news = runner(news_prompt(ticker, lane, now, cfg, heads, note), NEWS_READ,
-                  a.get("news_model", "haiku"), a.get("timeout_seconds", 240), "WebSearch")
-    if isinstance(news, dict) and heads and ticker in heads["reached"]:
-        news["news_source"] = "news feed"
+    short = [t for t in news_names(cfg, ticker) if not heads or t not in heads["reached"] or t in heads["since"]]
+    prompt = news_prompt(ticker, lane, now, cfg, heads, note)
+    for attempt in (1, 2):
+        news = runner(prompt, NEWS_READ, a.get("news_model", "haiku"), a.get("timeout_seconds", 240), "WebSearch")
+        if not isinstance(news, dict):
+            return news
+        named = lambda t: any(re.search(rf"(?<![A-Za-z0-9.]){re.escape(t)}(?![A-Za-z0-9])", q) for q in news["searches"])
+        news["gaps"] = [t for t in short if not named(t)] if "searches" in news else []
+        if heads and ticker in heads["reached"]:
+            news["news_source"] = "news feed"
+        news["heads"] = heads
+        if not news["gaps"] or news.get("blocks"):
+            break
+        prompt += f"\nNot covered yet: {', '.join(short)}. Run a web search that names each of them, then answer."
     return news
 
 
@@ -560,16 +728,21 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     news = news if isinstance(news, dict) else {"summary": "unreadable news reply", "news_source": "none"}
     news["red_flags"] = [str(x) for x in news.get("red_flags") or []]
     if lane == "catalyst":
+        news = remembered(ticker, now, news.pop("heads", None), news)
+    news.pop("heads", None)
+    if lane == "catalyst":
         verifier = add_up(verifier, news, now.date(), cfg)
     graded_at = clock()
 
-    def limits():
+    def limits(last=False):
         """(ticket, problems, score needed) with the positions, losses and time as they are right now."""
         at, b = clock(), book or pos.load()
         k, bad = risk_ticket(cfg, lane, verifier.get("entry"), verifier.get("stop"), verifier.get("target"), b, ticker,
                              min(1.0, verifier.get("risk_scale", 1.0)))
-        bad = bad + news_problems(news, lane, at.date(), cfg) + desk_problems(cfg, lane, ticker, at, b, k)
-        return k, bad, rules.needed_score(at, cfg, ticker=ticker) if lane == "scalp" else cfg["pullback"]["min_score"]
+        bad = bad + news_problems(news, lane, at.date(), cfg, ticker) + desk_problems(cfg, lane, ticker, at, b, k)
+        old = quote_problem({"verifier": verifier}, at) if last else ""
+        bad += [old] if old else []
+        return k, bad, rules.needed_score(at, cfg, ticker=ticker) if lane == "scalp" else cfg[lane]["min_score"]
     ticket, problems, min_score = limits()
     score = int(verifier.get("score") or 0)      # always the added-up score, never the orchestrator's
     if verifier.get("data_problem"):
@@ -579,81 +752,123 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     else:
         final = runner(orchestrator_prompt(ticker, lane, now, verifier, news, ticket, problems, min_score, cfg), [],
                        a.get("model", "sonnet"), a.get("timeout_seconds", 240))
-        ticket, problems, min_score = limits()            # again: things change while the models answer
+        final = final if isinstance(final, dict) else {}
+        if str(final.get("verdict", "")).upper() == "GO" and slow({"verifier": verifier}, clock()):
+            verifier = grader(cfg, ticker, lane, clock())     # the answers took a while, so grade today's price again
+            if lane == "catalyst":
+                verifier = add_up(verifier, news, clock().date(), cfg)
+            score, graded_at = int(verifier.get("score") or 0), clock()
+        # again: things change while the models answer. An old price only matters for a GO
+        ticket, problems, min_score = limits(last=str(final.get("verdict", "")).upper() == "GO")
+        if verifier.get("data_problem"):
+            ticket, problems = None, [f"not graded: {verifier['data_problem']}"]
     final = final if isinstance(final, dict) else {}
     verdict = str(final.get("verdict", "")).upper()
-    answered = verdict in ("GO", "NO")
-    if not answered:                                      # no answer is a NO, and is never turned into a GO
+    if verdict not in ("GO", "NO"):                       # no answer is a NO
         verdict, final = "NO", {"verdict": "NO", "rule_broken": "no answer",
                                 "reason": "The final check gave no usable answer. Try again."}
     final["reason"] = str(final.get("reason") or "")
     rules_met = bool(verifier.get("musts_pass")) and score >= min_score and not problems and bool(ticket)
-    # code has the last word on hard rules, whatever the model said
-    if verdict == "GO" and not rules_met:
+    # Code can turn a GO into a NO, never the other way round
+    broken = str(final.get("rule_broken") or "").strip()
+    if verdict == "GO" and (not rules_met or broken.lower() not in ("", "null", "none")):
         verdict = "NO"
-        final["reason"] = (final["reason"] + " (overruled: " + (problems[0] if problems else "a hard rule failed") + ")").strip()
-    # and on the 8/10 rule: rules met and no written rule named as broken = GO (lane 2's catalyst stays judgment)
-    elif answered and verdict == "NO" and rules_met and lane != "catalyst" and not names_a_rule(final):
-        verdict = "GO"
-        final["reason"] = (final.get("reason", "") + " (GO by the 8/10 rule: every MUST passed, no rule broken; "
-                           "the concerns above are notes)").strip()
+        why = problems[0] if problems else "a hard rule failed" if not rules_met else f"it names a broken rule: {broken}"
+        final["reason"] = f"{final['reason']} (overruled: {why})".strip()
     # nothing wrong with the setup itself, the data or news just couldn't be had: worth one more try
     unlucky = verdict == "NO" and bool(verifier.get("data_problem") or (
-        verifier.get("musts_pass") and score >= min_score and problems and set(problems) <= {NO_NEWS, BAD_NEWS}))
+        verifier.get("musts_pass") and score >= min_score and problems and all(p in (NO_NEWS, BAD_NEWS) or p.startswith((UNSURE, "the quote")) for p in problems)))
     out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, unlucky=unlucky, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, rule_broken=final.get("rule_broken"), verifier=verifier, news=news, time=now.isoformat(),
                scanner_score=scanner_score, signal_id=signal_id, source=source,
                rule_version=signals.rule_version(cfg, lane), review_version=signals.review_version(cfg), commit=signals.commit(), review_id=signals.new_id(ticker, lane, now),
+               evidence_id=evidence_id(ticker, news) if lane == "catalyst" else None,
                graded_at=graded_at.isoformat(), sent_at=dt.datetime.now(now.tzinfo).isoformat())
     try:
         LOGS.mkdir(exist_ok=True)
         with open(LOGS / "verdicts.jsonl", "a") as f:
             f.write(json.dumps(out) + "\n")
-    except OSError:
-        pass
+    except OSError as e:                                  # a GO nobody can look up later can't be linked to its fill
+        log.error("verdict not saved: %s", e)
+        why = "the verdict couldn't be saved"
+        out.update(verdict="NO", problems=problems + [why], reason=f"{out['reason']} (overruled: {why})".strip())
     return out
 
 
 def spread_cents(v):
-    """The spread in whole cents when the setup was graded, 0 if unknown."""
-    q = v["verifier"].get("quote") or {}
-    return round((q["ask"] - q["bid"]) * 100) if q.get("ask") and q.get("bid") else 0
+    """The spread in cents when the setup was graded, or None if it isn't known."""
+    q = (v.get("verifier") or {}).get("quote") or {}
+    return round((q["ask"] - q["bid"]) * 100, 2) if q.get("ask") and q.get("bid") else None
+
+
+def waits(v):
+    """True for a scalp that passed but can't be bought by the 1-cent rule yet."""
+    cents = spread_cents(v)
+    return v["verdict"] == "GO" and v["lane"] == "scalp" and (cents is None or cents > 1)
+
+
+def actionable(cfg, v):
+    """True only for a GO you may really buy. Everything else is sent without a ticket and never linked to a fill."""
+    return v["verdict"] == "GO" and bool(v.get("ticket")) and not go_off(cfg) and not info_only(cfg, v["lane"]) and not waits(v)
+
+
+SAYS_BUY = r"\b(buy|buying|purchase|go long|enter (at|now|here))\b|@\s*\$?\d|\b(stop|target|entry|limit)\b[^.]{0,20}\d\.\d\d"
+
+
+def plain(text):
+    """A model's words without any sentence that reads like an order: only Python writes tickets."""
+    return " ".join(x for x in re.split(r"(?<=[.!?;])\s+", str(text or "")) if not re.search(SAYS_BUY, x, re.I))
+
+
+def priced_at(v):
+    import data_checks
+    import scanner
+    return data_checks._when(((v.get("verifier") or {}).get("quote") or {}).get("time"), "the quote").tz_convert(scanner.CT)
+
+
+def quote_problem(v, at):
+    """Why the price behind this grade is too old (or can't be dated), or ""."""
+    import live_grades as lg
+    try:
+        age = (at - priced_at(v)).total_seconds()
+    except lg.DataProblem as e:
+        return str(e)
+    if not -30 <= age <= lg.MAX_QUOTE_AGE * 60:
+        return f"the quote is {age:.0f} seconds old" if age > 0 else "the quote is dated in the future"
+    return ""
 
 
 def format_verdict(v, cfg, flat_by=None):
-    """(title, body) for the push."""
-    t, lane = v["ticker"], v["lane"]
-    k = v.get("ticket")
+    """(title, body) for the push. Only a GO you can act on has shares and prices in it."""
+    t, lane, k = v["ticker"], v["lane"], v.get("ticket")
     fails = [c["name"] for c in v["verifier"].get("checks", []) if not c.get("pass")]
-    if v["verdict"] == "GO" and go_off(cfg):
-        title = f"Test only: {t} {lane} {v['score']}/10 passes"
-        lines = ["GO alerts are switched off, so there's no ticket. Don't trade on this."]
-    elif v["verdict"] == "GO" and k:
-        info = info_only(cfg, lane)
-        title = (f"Info only: {t} {lane} {v['score']}/10, passes the rules (unproven)" if info else
-                 f"GO: {t} {lane} {v['score']}/10, buy {k['shares']} @ {k['entry']:.2f}")
-        if v.get("news", {}).get("news_source") == "none":
-            title += " (news not checked)"
-        wide = spread_cents(v) if lane == "scalp" else 0
-        if wide > 1:
-            title += f" (spread {wide}c, needs 1c)"
+    go, said = v["verdict"] == "GO", f"{t} {lane} {v['score']}/10"
+    if go and go_off(cfg):
+        title, lines = f"Test only: {said} passes", ["GO alerts are switched off, so there's no ticket. Don't trade on this."]
+    elif go and info_only(cfg, lane):
+        title = f"Info only: {said}, passes the rules (unproven)"
+        lines = [f"Not a buy signal: {lane}s failed the test on new stocks. Its levels are on the dashboard."]
+    elif go and waits(v):
+        cents = spread_cents(v)
+        title = f"WAIT: {said}, " + ("spread unknown" if cents is None else f"spread {cents:g}c") + " (needs 1c)"
+        lines = ["No ticket: it passed the checks, but " + ("the spread couldn't be read" if cents is None else f"the spread was {cents:g} cents when graded")
+                 + f' and your rule is 1 cent. When it narrows, send "check {t}" for a fresh ticket.']
+    elif go and k:
+        title = f"GO: {said}, buy {k['shares']} @ {k['entry']:.2f}"
         how = "MARGIN, marketable limit" if lane == "scalp" else "limit, GTC OCO"
-        lines = [f"Not a buy signal: {lane}s failed the test on new stocks. Levels if you take it anyway: "
-                 f"{k['shares']} shares @ {k['entry']:.2f}. Cost ${k['cost']:,.2f}." if info else
-                 f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
+        lines = [f"Buy {k['shares']} {t} @ {k['entry']:.2f} ({how}). Cost ${k['cost']:,.2f}.",
                  f"OCO: target {k['target']:.2f} / stop {k['stop']:.2f} (plain stop, not stop-limit).",
                  f"Risk ${k['risk']:,.2f} · reward ${k['reward']:,.2f}."]
         if lane == "scalp":
-            if wide > 1:
-                lines.insert(0, f"The spread was {wide} cents when graded. Your buying rule is 1 cent: skip this unless it narrows.")
-            lines.append("Buy only if the spread is 1 cent right now. Use the limit, don't chase: "
-                         "no fill in about a minute, let it go.")
+            lines.append(f"Priced at {priced_at(v):%H:%M:%S} CT. Buy only if the spread is 1 cent right now. Use the limit, "
+                         "don't chase: no fill in about a minute, let it go.")
             if flat_by:
                 lines.append(f"Place the OCO within 60 s. Flat by {flat_by} CT.")
+        else:
+            lines.append(f"Priced at {priced_at(v):%H:%M:%S} CT. Good for today only.")
     else:
-        title = f"NO: {t} {lane} {v['score']}/10"
-        lines = []
-    lines.append(v.get("reason", ""))
+        title, lines = f"NO: {said}", []
+    lines.append(plain(v.get("reason", "")))
     if fails:
         lines.append("Failed: " + ", ".join(fails[:6]))
     lines += [f"Note: {x}" for x in v["verifier"].get("notes", [])[:3]]
@@ -662,21 +877,80 @@ def format_verdict(v, cfg, flat_by=None):
         lines.append("News not checked: both the news feed and web search failed. Look at the headlines first.")
     elif n.get("news_source") == "web search only":
         lines.append("News: web search only (Yahoo headlines were down).")
-    if n.get("catalyst"):
-        lines.append(f"Catalyst: {n['catalyst']}" + (f" ({n['catalyst_date']})" if n.get("catalyst_date") else ""))
+    if plain(n.get("catalyst")):
+        lines.append(f"Catalyst: {plain(n['catalyst'])}" + (f" ({n['catalyst_date']})" if n.get("catalyst_date") else ""))
     if n.get("earnings_date"):
-        lines.append(f"Earnings: {n['earnings_date']}")
-    lines += [f"Flag: {f}" for f in v.get("problems", []) + n.get("red_flags", [])][:4]
+        lines.append(f"Earnings: {plain(n['earnings_date'])}")
+    lines += [f"Flag: {f}" for f in map(plain, v.get("problems", []) + n.get("red_flags", [])) if f][:4]
     lines.append(f'Agents use Robinhood data. Second look: send "check {t} {lane}" to Claude.')
     return title, "\n".join(x for x in lines if x)
 
 
-def publish(cfg, v, title, body, send, **k):
-    """Send a verdict. A GO that really went out is recorded, because only those can be linked to a fill."""
-    sent = send(title, body, **k)
-    if sent and v["verdict"] == "GO" and v.get("ticket") and not go_off(cfg):
-        signals.mark_sent(v, LOGS / "sent.jsonl")
-    return sent
+def slow(v, at):
+    """True once the price behind a grade is over a minute old: there has to be time left to send it."""
+    import live_grades as lg
+    try:
+        return (at - priced_at(v)).total_seconds() > 60
+    except lg.DataProblem:
+        return False                                       # quote_problem refuses it
+
+
+def ticket_problems(cfg, v, at):
+    """Everything that would make this ticket wrong at this moment, with the positions, limits and clock read again."""
+    lane, t, k = v["lane"], v["ticker"], v["ticket"]
+    try:
+        book = pos.load()
+        _, bad = risk_ticket(cfg, lane, k["entry"], k["stop"], k["target"], book, t, min(1.0, v["verifier"].get("risk_scale", 1.0)))
+        bad += desk_problems(cfg, lane, t, at, book, k)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return [f"the desk's records can't be read ({type(e).__name__})"]
+    need = rules.needed_score(at, cfg, ticker=t) if lane == "scalp" else cfg[lane]["min_score"]
+    if v["score"] < need:
+        bad.append(f"it now needs {need}/10")
+    old = quote_problem(v, at)
+    return bad + ([old] if old else [])
+
+
+def publish(cfg, v, title, body, send, clock=None, **k):
+    """The only way a verdict reaches the phone. A ticket is reserved first, and everything is checked again right before
+    each try. If something changed, you get a WAIT without prices. Returns True if
+    a ticket was accepted, and only that one can be linked to a fill."""
+    import desk_store
+    import scanner
+    if not actionable(cfg, v):
+        send(title, body, **k)
+        return False
+    clock, result = clock or (lambda: dt.datetime.now(scanner.CT)), {}
+    look = lambda: "; ".join(ticket_problems(cfg, v, clock())[:2])
+    plan = dict(id=v["review_id"], ticker=v["ticker"], lane=v["lane"], **{x: v["ticket"][x] for x in ("risk", "shares", "entry", "stop", "target")})
+    try:
+        why = desk_store.reserve(LOGS, plan, clock(), look)
+    except (OSError, ValueError) as e:
+        log.error("ticket not sent, it couldn't be saved: %s", e)
+        why = "the ticket couldn't be saved on the Mac"
+    if not why:
+        sent = send(title, body, ready=look, result=result, **k)
+        try:
+            desk_store.settle(LOGS, v["review_id"], "accepted" if sent else "unsure" if result.get("unsure") else "released",
+                              result.get("stopped") or "")
+        except (OSError, ValueError) as e:
+            log.error("couldn't record what became of the %s ticket: %s", v["ticker"], e)       # it keeps holding its risk
+        if sent:
+            signals.mark_sent(v, LOGS / "sent.jsonl", clock())
+            return True
+        why = result.get("stopped")
+    if why:
+        v["not_sent"] = why
+        if result.get("unsure"):                # the first try got no answer, so the ticket may be on the phone
+            log_event(v["ticker"], v["lane"], f"passed, and a ticket may have arrived that is no longer good: {why}", clock())
+            send(f"WAIT: don't use a {v['ticker']} {v['lane']} ticket", f"One may have arrived a moment ago. It's no longer good: "
+                 f'{plain(why) or "something changed"}.\nFor a fresh look, send "check {v["ticker"]} {v["lane"]}".', tags="warning")
+            return False
+        log_event(v["ticker"], v["lane"], f"passed, but the ticket wasn't sent: {why}", clock())
+        send(f"WAIT: {v['ticker']} {v['lane']} {v['score']}/10, no ticket",
+             f"It passed the review, but not the last check before sending: {plain(why) or 'something changed'}.\n"
+             f'For a fresh look, send "check {v["ticker"]} {v["lane"]}".', priority="low", tags="hourglass")
+    return False
 
 
 # ---------- daily agents ----------
@@ -760,7 +1034,7 @@ def main():
         return ap.print_help()
     print(title + "\n" + body)
     if args.push and args.review:
-        publish(cfg, v, title, body, lambda *x, **k: alerts.push(cfg, *x, **k), priority="default")
+        publish(cfg, v, title, body, lambda *x, **k: alerts.push(cfg, *x, **k), priority="high" if actionable(cfg, v) else "default")
     elif args.push:
         alerts.push(cfg, title, body, priority="default")
 

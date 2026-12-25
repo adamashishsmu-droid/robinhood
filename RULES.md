@@ -26,7 +26,9 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - Loss limit: no more scalps for the day once they have lost $100 (closed trades).
 
 ## Lane 2: Catalyst swing (about 1 week)
-- MUST: a named catalyst within about a week, and no earnings before the exit.
+- MUST: a named catalyst with a source and a confirmed date, from today to 7 trading days out (the time stop). A past, vague or missing date is watch only.
+- MUST: the next earnings report comes after that last day.
+- 8/10 to trade.
 - MUST: above the 20 and 50 daily SMA, with the 20 above the 50.
 - MUST: daily ADX at least 20.
 - GRADE: RSI 50-70.

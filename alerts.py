@@ -7,10 +7,14 @@ import datetime as dt
 import hmac
 import json
 import logging
+import socket
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import settings
 
 log = logging.getLogger("scanner")
 CT = ZoneInfo("America/Chicago")
@@ -47,10 +51,16 @@ def record(title, body, path=None, sent=True):
 
 
 def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_with_upwards_trend",
-         actions=None, tries=3):
+         actions=None, tries=3, ready=None, result=None):
     """Returns True only if ntfy accepted it; tries up to 3 times.
+    ready() runs before every try; if it returns a reason, nothing more is sent and result["stopped"] has it.
+    result["unsure"] is set when a try may have arrived although no answer came back (a timeout).
     actions: list of ntfy action strings, e.g. "http, Mark checked, <url>, method=POST, clear=true"."""
-    a = cfg["alerts"]
+    a, result = cfg["alerts"], {} if result is None else result
+    if not settings.has_topic(cfg):
+        log.error("not sent, no ntfy topic in local.toml: %s", title)
+        record(title, body, sent=False)
+        return False
     url = f"{a['ntfy_server'].rstrip('/')}/{a['ntfy_topic']}"
     headers = {"Title": _ascii(title), "Priority": priority, "Tags": tags}
     link = dashboard_link(cfg)
@@ -60,6 +70,11 @@ def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_
         headers["Actions"] = _ascii("; ".join(actions[:3]))
     req = urllib.request.Request(url, data=body.encode("utf-8"), method="POST", headers=headers)
     for wait in (1, 3, None)[3 - tries:]:
+        why = ready() if ready else ""
+        if why:
+            log.warning("not sent: %s (%s)", title, why)
+            result["stopped"] = why
+            return False
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 resp.read()
@@ -67,6 +82,9 @@ def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_
             record(title, body)
             return True
         except Exception as e:
+            refused = isinstance(e, urllib.error.HTTPError) or isinstance(getattr(e, "reason", e), (socket.gaierror, ConnectionRefusedError))
+            if not refused:
+                result["unsure"] = True
             if wait is None:
                 log.error("push failed (%s); alert was:\n%s\n%s", e, title, body)
             else:

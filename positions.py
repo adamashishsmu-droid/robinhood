@@ -1,8 +1,9 @@
-"""Open positions and price watches, kept in positions.toml next to this file.
+"""Open positions and price watches, kept in positions.toml next to this file. Every buy and sale is also a line in
+logs/trades.jsonl, written first. Each trade has an id in both, so problems() can tell when they disagree.
 
 Add or close with the command line instead of editing by hand:
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48
-  python3 scanner.py --close MUU
+  python3 scanner.py --close MUU 21.48
 """
 import contextlib
 import datetime as dt
@@ -69,6 +70,8 @@ def _val(v):
 
 def save(data, path=PATH):
     out = ["# Open positions and price watches. Use scanner.py --add / --close to change.", ""]
+    if "trades_logged" in data:                    # how many journal lines there should be, so a lost one is noticed
+        out += [f"trades_logged = {int(data['trades_logged'])}", ""]
     for kind in ("position", "watch", "skip", "checked"):
         for item in data.get(kind, []):
             out.append(f"[[{kind}]]")
@@ -82,34 +85,142 @@ def save(data, path=PATH):
         tmp.unlink(missing_ok=True)
 
 
-def _log_trade(path, action, p, must=False):
-    """Append to the journal. must=True raises if it can't be written."""
+def _journal(path):
+    return Path(path).parent / "logs" / "trades.jsonl"
+
+
+def _rows(path):
+    """(rows, numbers of the damaged lines) from the journal. Raises OSError if it's there but can't be read."""
     try:
-        f = Path(path).parent / "logs" / "trades.jsonl"
-        f.parent.mkdir(exist_ok=True)
-        with open(f, "a") as fh:
-            fh.write(json.dumps({"date": dt.date.today().isoformat(), "time": f"{dt.datetime.now():%H:%M:%S}",
-                                 "action": action, **p}) + "\n")
+        lines = _journal(path).read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return [], []
+    rows, bad = [], []
+    for i, ln in enumerate(lines, 1):
+        try:
+            row = json.loads(ln)
+            if not (isinstance(row, dict) and row.get("action")) or ("pnl" in row and not math.isfinite(row["pnl"])):
+                raise ValueError
+            rows.append(row)
+        except (ValueError, TypeError):
+            bad.append(i)
+    return rows, bad
+
+
+def _seen(path):
+    """The rows that can be read, for lists on screen. Limits use problems() to know if any are missing."""
+    try:
+        return _rows(path)[0]
     except OSError:
-        if must:
-            raise
-        log.warning("couldn't write %s to the trade journal", action)
+        return []
+
+
+def _append(path, row):
+    """Add one line and wait until it's on the disk."""
+    f = _journal(path)
+    f.parent.mkdir(exist_ok=True)
+    with open(f, "ab+") as fh:
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":                # a line cut off by a crash stays on its own
+                fh.write(b"\n")
+        fh.write(json.dumps(row).encode() + b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _log_trade(path, data, action, p, **extra):
+    """Append to the journal and count the line in the book. Raises OSError if it can't be written."""
+    if "trades_logged" not in data:
+        try:
+            rows, bad = _rows(path)
+            data["trades_logged"] = len(rows) + len(bad)
+        except OSError:
+            pass
+    _append(path, {"date": dt.date.today().isoformat(), "time": f"{dt.datetime.now():%H:%M:%S}", "action": action, **p, **extra})
+    data["trades_logged"] = data.get("trades_logged", 0) + 1
+
+
+def _is(row, p):
+    """True if this journal row is about this position. Trades from before ids are matched by their numbers."""
+    if p.get("id") or row.get("id"):
+        return row.get("id") == p.get("id")
+    return all(row.get(k) == p.get(k) for k in ("ticker", "entry", "shares", "opened"))
+
+
+def _unsold(rows):
+    """The buys in the journal with no sale or removal after them, oldest first."""
+    out = []
+    for r in rows:
+        if r["action"] == "opened":
+            out.append(r)
+        elif r["action"] == "closed":
+            same = [x for x in out if _is(x, r)]
+            if same:
+                out.remove(same[-1])
+    return out
+
+
+def problems(path=PATH):
+    """Everything wrong with the trade records. While there is anything, losses and open risk can't be trusted, so
+    there are no new tickets. Buys and sales can still be recorded."""
+    try:
+        data = load(path)
+        held = [(p["ticker"], p) for p in data["position"]]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return [f"positions.toml can't be read ({type(e).__name__})"]
+    try:
+        rows, bad = _rows(path)
+    except OSError as e:
+        return [f"the trade journal can't be read ({type(e).__name__})"]
+    out = [f"line {', '.join(map(str, bad[:5]))} of the trade journal is damaged"] if bad else []
+    lost = data.get("trades_logged", 0) - len(rows) - len(bad)
+    if lost > 0:
+        out.append(f"{lost} line{'s are' if lost > 1 else ' is'} missing from the trade journal")
+    ids = lambda action: {r["id"]: r["ticker"] for r in rows if r["action"] == action and r.get("id")}
+    opened, closed, book = ids("opened"), ids("closed"), {p["id"]: t for t, p in held if p.get("id")}
+    out += [f"{t} is held, but its buy isn't in the journal" for i, t in book.items() if i not in opened]
+    out += [f"{t} was sold in the journal, but is still held: record the sale again" for i, t in book.items() if i in closed]
+    out += [f"{t} was bought in the journal, but isn't held: record the buy again" for i, t in opened.items()
+            if i not in closed and i not in book]
+    return out
+
+
+@_one_at_a_time
+def accept(why, path=PATH):
+    """Make the journal and the book agree again, after you compared both with Fidelity. The book is taken as right, except
+    for a sale that's already in the journal. A damaged journal is kept as a copy first. A trade that was bought and is
+    neither held nor sold is refused: its sale may be the damaged line, and dropping it would erase a loss."""
+    if len(str(why).split()) < 2:
+        raise ValueError("say what you checked, in a few words")
+    data = load(path)
+    rows, bad = _rows(path)
+    ids = lambda action: {r["id"] for r in rows if r["action"] == action and r.get("id")}
+    opened, closed = ids("opened"), ids("closed")
+    lost = [r for r in _unsold(rows) if not any(_is(r, p) for p in data["position"])]
+    if lost:
+        r = lost[0]
+        raise ValueError(f"{r['ticker']} was bought on {r['opened']} and is neither held nor sold in the records. Put it back with: python3 scanner.py "
+                         f"--add {r['ticker']} {r['lane']} {r['shares']} {r['entry']} {r['stop']} {r['target']}   Then record the sale with "
+                         f"--close {r['ticker']} PRICE, or take it out with --remove {r['ticker']} WHY if you never bought it")
+    f = _journal(path)
+    if bad:
+        f.with_name(f"trades-damaged-{dt.datetime.now():%Y%m%d-%H%M%S}.jsonl").write_bytes(f.read_bytes())
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        os.replace(tmp, f)
+    data["trades_logged"] = len(rows)
+    data["position"] = [p for p in data["position"] if p.get("id") not in closed]
+    for p in data["position"]:
+        if p.get("id") and p["id"] not in opened:
+            _log_trade(path, data, "opened", p, late=why)
+    _log_trade(path, data, "checked", {"why": why})
+    save(data, path)
 
 
 def trades_on(day, path=PATH):
-    """[(action, position dict)] logged on `day` (adds and closes)."""
-    out = []
-    try:
-        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
-            try:
-                t = json.loads(ln)
-            except ValueError:
-                continue
-            if t.get("date") == day.isoformat():
-                out.append((t.pop("action"), t))
-    except OSError:
-        pass
-    return out
+    """[(action, position dict)] logged on `day` (adds, stops and closes)."""
+    return [(t.pop("action"), t) for t in _seen(path) if t.get("date") == day.isoformat() and t["action"] != "checked"]
 
 
 def _ledger(path, text):
@@ -118,26 +229,47 @@ def _ledger(path, text):
 
 
 @_one_at_a_time
-def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH):
+def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH, plan="recent"):
+    """Record a buy. plan is the GO it came from, None for your own idea, or "recent" to look for one."""
     if lane not in LANES:
         raise ValueError(f"lane must be one of {', '.join(LANES)}")
     ticker, n = ticker.upper(), int(shares)
     if n <= 0:
         raise ValueError("shares must be above 0")
     entry, stop, target = _num(entry, "entry", above=0), _num(stop, "stop"), _num(target, "target")
-    opened = dt.date.fromisoformat(opened).isoformat() if opened else dt.date.today().isoformat()
+    given, opened = opened, dt.date.fromisoformat(opened).isoformat() if opened else dt.date.today().isoformat()
     data = load(path)
     if any(p["ticker"] == ticker for p in data["position"]):
         raise ValueError(f"{ticker} is already open; --close it first")
     data["position"].append(dict(
         ticker=ticker, lane=lane, shares=n, entry=entry, stop=stop, target=target, opened=opened))
-    if data["position"][-1]["opened"] == dt.date.today().isoformat():      # link it to the GO that led to it
+    if isinstance(plan, dict) or data["position"][-1]["opened"] == dt.date.today().isoformat():      # link it to its GO
         import signals
-        go = signals.recent_go(ticker, dt.datetime.now().astimezone(), Path(path).parent / "logs" / "verdicts.jsonl", lane)
-        data["position"][-1].update(signals.plan_fields(go))
-    save(data, path)
+        if plan == "recent":
+            plan = signals.recent_go(ticker, dt.datetime.now().astimezone(), Path(path).parent / "logs" / "verdicts.jsonl", lane)
+        data["position"][-1].update(signals.plan_fields(plan))
     p = data["position"][-1]
-    _log_trade(path, "opened", p)
+    mine = lambda r: all(r.get(k) == p[k] for k in ("ticker", "lane", "shares", "entry") + (("opened",) if given else ()))
+    rows = _seen(path)
+    before = next((r for r in _unsold(rows) if mine(r)), None)
+    if before:                                      # a crash came between the journal and the book: finish that buy
+        now = {k: p[k] for k in ("stop", "target")}
+        p.clear()                                   # its first date and the GO it came from stay
+        p.update({k: v for k, v in before.items() if k not in ("action", "date", "time", "late")}, **now)
+        data["trades_logged"] = max(data.get("trades_logged", 0), len(rows))
+    else:
+        p["id"] = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{ticker}-{secrets.token_hex(3)}"
+        try:
+            _log_trade(path, data, "opened", p)
+        except OSError:                             # what you hold matters more: keep it, and problems() says so
+            log.error("couldn't write the %s buy to the trade journal", ticker)
+    save(data, path)
+    if isinstance(plan, dict) and plan.get("review_id"):
+        import desk_store
+        try:                                        # from here the position holds the risk, not the ticket
+            desk_store.settle(Path(path).parent / "logs", plan["review_id"], "consumed")
+        except (OSError, ValueError) as e:
+            log.error("couldn't mark the %s ticket as bought: %s", ticker, e)
     stops = (f"OCO stop {p['stop']:.2f} / target {p['target']:.2f}" if p["stop"] or p["target"] else "no stop/target")
     _ledger(path, f"Bought {p['shares']} {ticker} @ {p['entry']:.2f} ({lane}), {stops}. "
                   f"Cost ${p['shares'] * p['entry']:,.2f}.")
@@ -155,8 +287,6 @@ def r_multiple(p, exit_price):
 def _closed(p, exit_price):
     """(journal record, ledger line) for a position being closed."""
     rec = dict(p)
-    if exit_price is None:
-        return rec, f"Removed {p['ticker']} ({p['lane']}) from tracking, no exit price given."
     rec["exit"] = exit_price
     rec["pnl"] = round((exit_price - p["entry"]) * p["shares"], 2)
     rec["r"], basis = r_multiple(p, exit_price)
@@ -172,46 +302,61 @@ def _closed(p, exit_price):
                  f"[({exit_price:.2f} - {p['entry']:.2f}) x {p['shares']}].")
 
 
-def _already_logged(path, p):
-    """True if this exact position's sale is the last thing in the journal for its stock: a crash came
-    between the journal and the save, so logging it again would count the P&L twice."""
-    last = None
-    try:
-        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
-            try:
-                t = json.loads(ln)
-            except ValueError:
-                continue
-            if t.get("ticker") == p["ticker"]:
-                last = t
-    except OSError:
-        return False
-    same = ("entry", "shares", "opened")
-    return bool(last) and last.get("action") == "closed" and "exit" in last and all(last.get(k) == p[k] for k in same)
-
-
-@_one_at_a_time
-def close(ticker, exit_price=None, path=PATH, sure=False):
-    """Remove a position after you sold it. With exit_price, the journal records P&L and R.
-    The journal is written first: if that fails, the position stays open and nothing is lost."""
-    x = None if exit_price in (None, "") else _num(exit_price, "exit price", above=0)
-    data = load(path)
+def _find(ticker, data):
     gone = [p for p in data["position"] if p["ticker"] == ticker.upper()]
     if not gone:
         raise ValueError(f"{ticker.upper()} isn't in positions.toml")
+    return gone
+
+
+def _finish(path, data, gone, record):
+    """Journal the end of each position, then take it out of the book. If the journal can't be written the position
+    stays and nothing is lost. A sale the journal already has (a crash before the book was saved) isn't added again."""
+    rows = _rows(path)[0]
+    for p in gone:
+        if p.get("id") and not any(r["action"] == "opened" and _is(r, p) for r in rows):
+            _log_trade(path, data, "opened", p, date=p["opened"], late="the buy was missing")
+        last = next((r for r in reversed(rows) if r["action"] in ("opened", "closed") and r.get("ticker") == p["ticker"]), None) \
+            if not p.get("id") else next((r for r in rows if r["action"] == "closed" and _is(r, p)), None)
+        if last and last["action"] == "closed" and _is(last, p):
+            data["trades_logged"] = max(data.get("trades_logged", 0), len(rows))
+        else:
+            _log_trade(path, data, "closed", record(p))
+    data["position"] = [p for p in data["position"] if p not in gone]
+    save(data, path)
+
+
+@_one_at_a_time
+def close(ticker, exit_price, path=PATH, sure=False):
+    """Record a sale at the price you got: P&L and R go to the journal. A wrong entry is taken out with remove()."""
+    if not str(exit_price or "").strip():
+        raise ValueError(f"nothing saved: give the price you sold {ticker.upper()} at. To take out a wrong entry instead, run: "
+                         f"python3 scanner.py --remove {ticker.upper()} WHY")
+    x = _num(exit_price, "exit price", above=0)
+    data = load(path)
+    gone = _find(ticker, data)
     for p in gone:                      # a slipped decimal would put a huge false loss in the journal and the trial
-        off = abs(x / p["entry"] - 1) if x and p["entry"] else 0
+        off = abs(x / p["entry"] - 1) if p["entry"] else 0
         if off > (0.25 if p["lane"] == "scalp" else 0.6) and not sure:
             raise ValueError(f"nothing saved: {x:g} is {off:.0%} away from your {p['entry']:g} entry. If it's right, run: "
                              f"python3 scanner.py --close {p['ticker']} {x:g} sure")
-    data["position"] = [p for p in data["position"] if p["ticker"] != ticker.upper()]
-    done = [_closed(p, x) for p in gone]
-    for p, (rec, _) in zip(gone, done):
-        if not _already_logged(path, p):
-            _log_trade(path, "closed", rec, must=True)
-    save(data, path)
-    for _, line in done:
-        _ledger(path, line)
+    _finish(path, data, gone, lambda p: _closed(p, x)[0])
+    for p in gone:
+        _ledger(path, _closed(p, x)[1])
+    return data
+
+
+@_one_at_a_time
+def remove(ticker, reason, path=PATH):
+    """Take out an entry that was wrong, with the reason. It isn't a sale, so it has no P&L."""
+    reason = " ".join(str(reason or "").split())
+    if not reason:
+        raise ValueError("say why, for example: typed the wrong ticker")
+    data = load(path)
+    gone = _find(ticker, data)
+    _finish(path, data, gone, lambda p: dict(p, removed_because=reason))
+    for p in gone:
+        _ledger(path, f"Removed {p['ticker']} ({p['lane']}) from tracking, not a sale: {reason}.")
     return data
 
 
@@ -225,8 +370,11 @@ def move_stop(ticker, new_stop, path=PATH):
             if p["stop"]:                  # a first stop on a trade that had none is the original
                 p.setdefault("orig_stop", p["stop"])
             old, p["stop"] = p["stop"], new_stop
+            try:
+                _log_trade(path, data, "stop", dict(p, old_stop=old))
+            except OSError:
+                log.error("couldn't write the %s stop to the trade journal", p["ticker"])
             save(data, path)
-            _log_trade(path, "stop", dict(p, old_stop=old))
             _ledger(path, f"Moved {p['ticker']} stop {old:.2f} -> {p['stop']:.2f} (OCO replaced on Fidelity).")
             return data
     raise ValueError(f"{ticker.upper()} isn't in positions.toml")
@@ -234,37 +382,19 @@ def move_stop(ticker, new_stop, path=PATH):
 
 def journal(path=PATH):
     """Closed trades that have an exit price, oldest first."""
-    out = []
-    try:
-        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
-            try:
-                t = json.loads(ln)
-            except ValueError:
-                continue
-            if t.get("action") == "closed" and "exit" in t:
-                out.append(t)
-    except OSError:
-        pass
-    return out
+    return [t for t in _seen(path) if t["action"] == "closed" and "exit" in t]
 
 
 def opened_trades(path=PATH):
-    """Every fill logged so far, oldest first (still open or not)."""
+    """Every fill logged so far, oldest first (still open or not), without the entries that were taken out as wrong."""
     out = []
-    try:
-        for ln in (Path(path).parent / "logs" / "trades.jsonl").read_text().splitlines():
-            try:
-                t = json.loads(ln)
-            except ValueError:
-                continue
-            if t.get("action") == "opened":
-                out.append(t)
-            elif t.get("action") == "closed" and not t.get("exit"):      # removed with no sale price: a wrong entry
-                same = [x for x in out if all(x.get(k) == t.get(k) for k in ("ticker", "opened", "entry", "shares"))]
-                if same:
-                    out.remove(same[-1])
-    except OSError:
-        pass
+    for t in _seen(path):
+        if t["action"] == "opened":
+            out.append(t)
+        elif t["action"] == "closed" and not t.get("exit"):
+            same = [x for x in out if _is(x, t)]
+            if same:
+                out.remove(same[-1])
     return out
 
 
@@ -288,6 +418,16 @@ def results(trades):
 
 def realized_today(lane, day, path=PATH):
     return round(sum(t["pnl"] for t in journal(path) if t["lane"] == lane and t["date"] == day.isoformat()), 2)
+
+
+def realized_low(lane, day, path=PATH):
+    """The lowest the day's realized P&L has been, 0 or less. A limit that was reached stays reached after a winner."""
+    total = low = 0.0
+    for t in journal(path):
+        if t["lane"] == lane and t["date"] == day.isoformat():
+            total = round(total + t["pnl"], 2)
+            low = min(low, total)
+    return low
 
 
 def swing_risk(data):

@@ -180,3 +180,26 @@ def test_since_keeps_tickers_that_only_lost():
     rows = pd.DataFrame([win, loss], columns=sb.RECORD_COLS)
     s = sb.summarize(rows, CFG, since=dt.date(2026, 12, 22))["live rules"]["0c"]
     assert s["n"] == 1 and s["avg_r"] == -1.0
+
+
+def test_two_savers_at_once_keep_every_bar(tmp_path, monkeypatch):
+    """The evening job and a manual run used to read the same old file, and the last one to write won."""
+    import threading
+    day = dt.date(2026, 12, 23)
+    at = lambda m: pd.Timestamp(f"2026-12-23 08:{m}", tz="America/Chicago")
+    bar = lambda *m: pd.DataFrame({c: 1.0 for c in store.COLS}, index=pd.DatetimeIndex([at(x) for x in m]))
+    late = dt.datetime(2026, 12, 23, 18, 0, tzinfo=at(30).tzinfo)
+    store.save_bars(CFG, late, fetch=lambda ts: {"TQQQ": bar(30)}, root=tmp_path)
+    gate, real = threading.Barrier(2, timeout=1), store._read_day
+
+    def together(path):
+        d = real(path)
+        try:
+            gate.wait()                                    # both have read the old file before either writes, if they can
+        except threading.BrokenBarrierError:
+            pass
+        return d
+    monkeypatch.setattr(store, "_read_day", together)
+    ts = [threading.Thread(target=store.save_bars, args=(CFG, late, lambda _, m=m: {"TQQQ": bar(m)}, tmp_path)) for m in (35, 40)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert len(real(tmp_path / f"{day}.csv.gz")) == 3

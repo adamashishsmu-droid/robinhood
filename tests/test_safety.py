@@ -13,6 +13,7 @@ import alerts
 import commands
 import data
 import data_checks
+import desk_store
 import live_grades as lg
 import positions as pos
 import scanner
@@ -27,7 +28,8 @@ LIVE_STOP = trial.live_stop                     # conftest replaces it during te
 NOW = dt.datetime(2026, 12, 22, 10, 5, tzinfo=CT)
 EMPTY = {"position": [], "watch": [], "skip": [], "checked": []}
 NEWS = {"catalyst": "Investor day Dec 28", "red_flags": [], "blocks": [], "news_source": "news feed",
-        "sentiment": "neutral", "earnings_date": "2027-02-10"}
+        "checked": dict(halt="clear", offering="clear", release="clear", earnings="clear"),
+        "sentiment": "neutral", "earnings_date": "2027-02-10", "catalyst_date": "2026-12-28", "catalyst_source": "Company site"}
 GRADE = dict(price=50.0, score=10, musts_pass=True, checks=[], entry=50.05, stop=49.5, target=50.65, summary="", grader="python")
 
 
@@ -44,8 +46,11 @@ def review(final=None, news=NEWS, lane="scalp", ticker="TQQQ", now=NOW, grade=GR
                 raise news
             return copy.deepcopy(news)
         return final if final is not None else {"verdict": "GO"}
-    return agents.review(cfg, ticker, lane, "", now, runner=run, book=book,
-                         grader=lambda *a: dict(grade if lane != "catalyst" else verifier))
+    def grader(cfg, t, lane, at):
+        v = dict(verifier if lane == "catalyst" else grade)
+        q = v.get("quote", dict(bid=50.0, ask=50.01))
+        return v if "data_problem" in v else dict(v, quote=dict(dict(time=at.isoformat()), **q))
+    return agents.review(cfg, ticker, lane, "", now, runner=run, book=book, grader=grader)
 
 
 # ---------- verdicts fail closed ----------
@@ -72,12 +77,9 @@ def test_ordinary_red_flags_do_not_block():
     assert review(news=dict(NEWS, red_flags=["Chip stocks are weak today", None]))["verdict"] == "GO"
 
 
-def test_an_unconfirmed_check_is_not_a_broken_rule():
-    """Dec 24, 2026: SOXL 8/10 passed everything and got a NO because the calendar "couldn't be confirmed"."""
+def test_a_no_stays_a_no_whatever_it_names():
     no = lambda why, **k: review({"verdict": "NO", "rule_broken": why, "reason": "x"}, **k)
-    for why in (None, "news and calendar could not be confirmed", "must", "score", "risk"):
-        assert no(why)["verdict"] == "GO"
-    for why in ("halt", "offering", "release", "earnings", "Trading halt reported", "Fed decision in 10 minutes", "CPI due",
+    for why in (None, "news and calendar could not be confirmed", "must", "score", "risk", "halt", "offering", "release", "earnings", "Trading halt reported", "Fed decision in 10 minutes", "CPI due",
                 "trading suspended", "secondary share sale", "release window not confirmed"):
         v = no(why)
         assert v["verdict"] == "NO" and v["rule_broken"] == why
@@ -96,7 +98,7 @@ def test_headlines_come_from_python(monkeypatch):
     assert review(news=RuntimeError("timeout"))["verdict"] == "NO"                     # headlines nobody judged don't count
     assert review(news={})["verdict"] == "NO"
     for got in (None, heads("QQQ", failed=["TQQQ"])):                                  # QQQ's news isn't TQQQ's
-        monkeypatch.setattr(data, "headlines", lambda t, now: got)
+        monkeypatch.setattr(data, "headlines", lambda t, now, got=got: got)
         assert review(news=unread)["verdict"] == "NO"
         assert review(news=dict(NEWS, news_source="web search only"))["verdict"] == "GO"
     assert set(CFG["tickers"]["bull"] + CFG["tickers"]["inverse"]) <= set(CFG["news"]["underlying"])
@@ -142,7 +144,7 @@ def test_yahoo_headlines_are_dated_and_failures_are_not_empty_news(monkeypatch):
 def test_wide_spread_is_on_the_ticket():
     push = lambda ask: agents.format_verdict(review(grade=dict(GRADE, quote=dict(bid=50.00, ask=ask))), CFG)
     title, body = push(50.09)
-    assert title.endswith("(spread 9c, needs 1c)") and body.startswith("The spread was 9 cents when graded")
+    assert title == "WAIT: TQQQ scalp 10/10, spread 9c (needs 1c)" and "spread was 9 cents when graded" in body
     title, body = push(50.01)
     assert "spread" not in title and body.startswith("Buy ")
 
@@ -194,8 +196,12 @@ def test_positions_are_read_again_before_the_verdict(monkeypatch):
     assert v["verdict"] == "NO" and "already held" in v["problems"][0]
 
 
-def test_three_ideas_cannot_pass_the_600_cap():
-    v = [review(lane="catalyst", ticker=t, verifier=lane2()) for t in ("AAPL", "MSFT", "AMZN")]
+def test_three_ideas_cannot_pass_the_600_cap(monkeypatch):
+    monkeypatch.setattr(pos, "load", lambda *a: EMPTY)
+    v = []
+    for t in ("AAPL", "MSFT", "AMZN"):
+        v.append(review(lane="catalyst", ticker=t, verifier=lane2()))
+        agents.publish(CFG, v[-1], *agents.format_verdict(v[-1], CFG), lambda *a, **k: True, clock=lambda: NOW)
     assert [x["verdict"] for x in v] == ["GO", "GO", "NO"] and "$600" in v[2]["problems"][0]
 
 
@@ -353,7 +359,8 @@ def test_failed_push_is_retried_and_reported(monkeypatch, tmp_path):
     monkeypatch.setattr(alerts, "HISTORY", tmp_path / "a.jsonl")
     monkeypatch.setattr(alerts.time, "sleep", lambda s: None)
     monkeypatch.setattr(alerts.urllib.request, "urlopen", down)
-    assert alerts.push(CFG, "GO: X", "body") is False and len(tries) == 3
+    cfg = dict(CFG, alerts=dict(CFG["alerts"], ntfy_topic="a-test-topic"))
+    assert alerts.push(cfg, "GO: X", "body") is False and len(tries) == 3
     assert json.loads((tmp_path / "a.jsonl").read_text())["sent"] is False
 
 
@@ -409,7 +416,8 @@ def test_key_is_hidden_in_logs():
 def test_dashboard_shows_test_only_without_a_ticket(tmp_path, monkeypatch):
     import dashboard
     monkeypatch.setattr(dashboard, "LOGS", tmp_path)
-    (tmp_path / "verdicts.jsonl").write_text(json.dumps(dict(review(), time=NOW.isoformat())) + "\n")
+    (tmp_path / "verdicts.jsonl").write_text(json.dumps(dict(review(), time=NOW.isoformat(), review_id="r1")) + "\n")
+    (tmp_path / "plans.json").write_text(json.dumps({"plans": [dict(id="r1", ticker="TQQQ", state="accepted", day="", risk=1)]}))
     on = dashboard.agent_reviews_html(CFG, NOW.date(), NOW)
     off = dashboard.agent_reviews_html(dict(CFG, alerts=dict(CFG["alerts"], go_pushes=False)), NOW.date(), NOW)
     assert ">GO<" in on and "Ticket:" in on and ">TEST ONLY<" in off and "Ticket:" not in off
@@ -591,9 +599,8 @@ def test_a_swing_bought_later_in_the_day_keeps_its_levels(tmp_path):
 
 def test_a_go_after_an_earlier_sale_still_counts_toward_the_600(monkeypatch, tmp_path):
     def go(t, hhmm):
-        with open(tmp_path / "verdicts.jsonl", "a") as f:
-            f.write(json.dumps(dict(ticker=t, lane="catalyst", verdict="GO", ticket={"risk": 300.0},
-                                    time=f"2026-12-22T{hhmm}:00-06:00")) + "\n")
+        at = dt.datetime.fromisoformat(f"2026-12-22T{hhmm}:00-06:00")
+        assert desk_store.reserve(tmp_path, dict(id="1", ticker=t, lane="catalyst", risk=300.0), at, lambda: "") == ""
     go("UPS", "11:30")
     log = []
     monkeypatch.setattr(pos, "trades_on", lambda day: log)
@@ -607,7 +614,7 @@ def test_a_go_after_an_earlier_sale_still_counts_toward_the_600(monkeypatch, tmp
 
 def test_a_corrected_entry_leaves_no_slippage(book):
     pos.add("TQQQ", "scalp", 73, 64.70, 54.0, 0, path=book)
-    pos.close("TQQQ", path=book)                                                     # removed, no sale price
+    pos.remove("TQQQ", "typed 64 for 54", path=book)
     pos.add("TQQQ", "scalp", 73, 54.70, 54.0, 0, path=book)
     assert [t["entry"] for t in pos.opened_trades(book) if t["ticker"] == "TQQQ"] == [54.70]
 

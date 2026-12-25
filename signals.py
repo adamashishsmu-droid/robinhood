@@ -27,12 +27,17 @@ SECTIONS = {"scalp": ("scalp", "market", "tickers"), "pullback": ("pullback", "m
 
 # What turns a grade into a GO or a NO. The scalp trial doesn't freeze these files, so each verdict says which
 # version judged it. Read when the program starts: files edited later aren't what is running.
-REVIEW = b"".join((HERE / f).read_bytes() for f in ("agents.py", "data_checks.py", "data.py", "positions.py"))
+REVIEW = b"".join((HERE / f).read_bytes() for f in (
+    "agents.py", "data_checks.py", "data.py", "positions.py", "signals.py", "settings.py", "trial.py", "alerts.py",
+    "scanner.py", "commands.py", "lane2.py", "desk_store.py", "trial.toml"))
+RUNNING = {name: (HERE / name).read_bytes() for names in CODE.values() for name in names}
 
 
 def review_version(cfg):
-    """Short fingerprint of the review step: the code above, entry times, news settings and the models used."""
-    part = {s: cfg.get(s) for s in ("schedule", "news", "agents")}
+    """Short fingerprint of the review step: the code above and every setting that can turn a grade into a GO or
+    decide who hears of it. Never a topic, key or address."""
+    part = {s: cfg.get(s) for s in ("schedule", "calendar", "news", "agents", "pullback", "catalyst", "swing")}
+    part["alerts"] = {k: cfg.get("alerts", {}).get(k) for k in ("mode", "go_pushes", "pullback_go")}
     return "review-" + hashlib.sha256(REVIEW + json.dumps(part, sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
@@ -42,7 +47,7 @@ def rule_version(cfg, lane):
         return lane
     h = hashlib.sha256()
     for name in CODE[lane]:
-        h.update((HERE / name).read_bytes())
+        h.update(RUNNING[name])
     h.update(json.dumps({s: cfg.get(s) for s in SECTIONS[lane]}, sort_keys=True, default=str).encode())
     return f"{lane}-{h.hexdigest()[:8]}"
 

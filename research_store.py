@@ -8,6 +8,7 @@ Yahoo only keeps about 60 days of 5-minute bars, so finished days are saved here
   python3 research_store.py             save every finished day Yahoo still has (safe to repeat)
 """
 import collections
+import contextlib
 import datetime as dt
 import gzip
 import hashlib
@@ -45,6 +46,15 @@ def _write_day(path, d):
     os.replace(tmp, path)
 
 
+@contextlib.contextmanager
+def _one_saver(root):
+    """From reading a day's file to replacing it, across programs, so no saver writes over another's bars."""
+    import fcntl
+    with open(root.with_name(root.name + ".lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def save_bars(cfg, now, fetch=None, root=None):
     """Save finished days. Bars already saved are never changed: a later download can only add
     missing ones. Returns {"days": files written, "added": bars added, "differ": saved bars that
@@ -59,27 +69,28 @@ def save_bars(cfg, now, fetch=None, root=None):
     if not bars:
         return out
     new = pd.concat([b[COLS].rename_axis("time").reset_index().assign(ticker=t) for t, b in bars.items()])
-    for day, d in new.groupby(new["time"].dt.date):
-        s = scanner.session(day, cfg)
-        if day > now.date() or (day == now.date() and (not s or now < s[1] + dt.timedelta(minutes=10))):
-            continue                                   # still trading: save it after the close
-        path = root / f"{day}.csv.gz"
-        if path.exists():
-            old = _read_day(path)
-            m = old.merge(d, on=["ticker", "time"], how="outer", suffixes=("", "_new"), indicator=True)
-            both = m[m["_merge"] == "both"]
-            changed = [(both[c] - both[c + "_new"]).abs() > 1e-6 for c in COLS]
-            out["differ"] += int(pd.concat(changed, axis=1).any(axis=1).sum())
-            keys = m.loc[m["_merge"] == "right_only", ["ticker", "time"]]
-            add = d.merge(keys, on=["ticker", "time"])
-            if add.empty:
-                continue
-            d = pd.concat([old, add])
-        else:
-            add = d
-        _write_day(path, d)
-        out["days"] += 1
-        out["added"] += len(add)
+    with _one_saver(root):
+        for day, d in new.groupby(new["time"].dt.date):
+            s = scanner.session(day, cfg)
+            if day > now.date() or (day == now.date() and (not s or now < s[1] + dt.timedelta(minutes=10))):
+                continue                                   # still trading: save it after the close
+            path = root / f"{day}.csv.gz"
+            if path.exists():
+                old = _read_day(path)
+                m = old.merge(d, on=["ticker", "time"], how="outer", suffixes=("", "_new"), indicator=True)
+                both = m[m["_merge"] == "both"]
+                changed = [(both[c] - both[c + "_new"]).abs() > 1e-6 for c in COLS]
+                out["differ"] += int(pd.concat(changed, axis=1).any(axis=1).sum())
+                keys = m.loc[m["_merge"] == "right_only", ["ticker", "time"]]
+                add = d.merge(keys, on=["ticker", "time"])
+                if add.empty:
+                    continue
+                d = pd.concat([old, add])
+            else:
+                add = d
+            _write_day(path, d)
+            out["days"] += 1
+            out["added"] += len(add)
     return out
 
 

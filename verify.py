@@ -6,6 +6,7 @@ nothing, spends no Claude usage and leaves positions and logs alone.
 It also breaks things on purpose (old bars, a missing quote, rules that don't match the settings)
 and fails if the desk doesn't notice.
 """
+import contextlib
 import datetime as dt
 import json
 import subprocess
@@ -21,6 +22,7 @@ import lane2
 import live_grades as lg
 import research_store as store
 import scalp_backtest as sb
+import settings
 import trial
 
 HERE = Path(__file__).resolve().parent
@@ -45,7 +47,8 @@ def rules_text_problems(text, cfg):
                 f"lost ${s['daily_loss_limit']:g}"],
             2: [f"RSI {c['rsi_low']}-{c['rsi_high']}", f"within {c['support_atr']:g} ATR of support", f"{c['max_run']} or more higher closes",
                 f"in the last {c['offering_days']} trading days", f"stop {c['stop_atr']:g} daily ATR below", f"target {c['target_r']:g}x the risk",
-                *lane2.SALE, f"daily ADX at least {c['min_adx']:g}", f"about ${c['max_risk']:g} risk", f"{c['time_stop_days']}-day time stop"],
+                *lane2.SALE, f"daily ADX at least {c['min_adx']:g}", f"about ${c['max_risk']:g} risk", f"{c['time_stop_days']}-day time stop",
+                f"to {c['time_stop_days']} trading days out", f"{c['min_score']}/10 to trade"],
             4: [f"within {p['near_sma20_pct']:g}% of the 20 SMA", f"ADX at least {p['min_adx']:g}",
                 f"RSI {p['rsi_low']}-{p['rsi_high']}", f"at least {p['min_r_to_t1']:g}R to the first target",
                 f"{p['stop_atr_min']:g}-{p['stop_atr_max']:g} ATR", f"VIX below {p['vix_max']:g}",
@@ -102,27 +105,49 @@ def same_grade(bars, cfg, tickers, bars_each=12):
 
 def fake_team(prompt, tools, model, timeout, builtin=""):
     if "News and catalyst" in prompt:
-        return {"red_flags": [], "blocks": [], "news_source": "web search only", "summary": "verify"}
+        return {"red_flags": [], "blocks": [], "news_source": "web search only", "summary": "verify",
+                "checked": {"halt": "clear", "offering": "clear", "release": "clear"}}
     return {"verdict": "GO", "score": 10, "reason": "verify"}
 
 
-def full_path(cfg, texts, ticker, now, change=lambda t: t):
-    """Raw replies -> grade -> risk -> verdict -> push text, with nothing sent or saved in logs/."""
+@contextlib.contextmanager
+def offline(vix=(16.0, 0.0)):
+    """An empty desk in a temporary folder: no real positions, losses, logs, headlines or VIX."""
     import data
-    import data_checks
-    keep = agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines
-    cfg = dict(cfg, alerts=dict(cfg["alerts"], go_pushes=True))
+    import positions as pos
+    keep = agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines, agents.record_problems, pos.load, pos.trades_on
     with tempfile.TemporaryDirectory() as tmp:
-        agents.LOGS, data.vix_change = Path(tmp), lambda: (16.0, 0.0)
-        agents.lost_today, trial.live_stop = lambda day: 0.0, lambda: ""
-        data.headlines = lambda *a, **k: None
+        agents.LOGS, data.vix_change, data.headlines = Path(tmp), lambda *a, **k: vix, lambda *a, **k: None
+        agents.lost_today, trial.live_stop, agents.record_problems = lambda day: 0.0, lambda: "", lambda: []
+        pos.load, pos.trades_on = lambda *a: EMPTY_BOOK, lambda *a: []
         try:
-            grader = lambda c, t, lane, n: lg.grade(c, t, lane, n, clock=lambda: now, fetcher=data_checks.checked_fetch(
-                t, lane, lambda calls, _: change(texts), lambda: now))
-            v = agents.review(cfg, ticker, "scalp", "verify", now, runner=fake_team, book=EMPTY_BOOK, grader=grader)
-            return v, *agents.format_verdict(v, cfg, "2:25")
+            yield Path(tmp)
         finally:
-            agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines = keep
+            (agents.LOGS, data.vix_change, agents.lost_today, trial.live_stop, data.headlines, agents.record_problems, pos.load,
+             pos.trades_on) = keep
+
+
+def full_path(cfg, texts, ticker, now, change=lambda t: t, vix=(16.0, 0.0), send_at=None):
+    """Raw replies -> agents.python_grade -> risk -> verdict -> publish, with a fake phone and nothing saved in logs/.
+    Returns (verdict, title, body); with send_at, also what the fake phone got."""
+    cfg = dict(cfg, alerts=dict(cfg["alerts"], go_pushes=True))
+    with offline(vix):
+        grader = lambda c, t, lane, n: agents.python_grade(c, t, lane, n, fetch=lambda *a: change(texts), clock=lambda: now)
+        v = agents.review(cfg, ticker, "scalp", "verify", now, runner=fake_team, book=EMPTY_BOOK, grader=grader)
+        title, body = agents.format_verdict(v, cfg, "2:25")
+        if not send_at:
+            return v, title, body
+        got = []
+
+        def phone(title, body, ready=None, result=None, **k):
+            why = ready() if ready else ""
+            if why:
+                result["stopped"] = why
+                return False
+            got.append(title + "\n" + body)
+            return True
+        agents.publish(cfg, v, title, body, phone, clock=lambda: send_at)
+        return v, title, body, got
 
 
 def a_trend(cfg, end):
@@ -181,10 +206,24 @@ def check_faults(cfg):
     for name, broken in faults.items():
         v, _, _ = full_path(cfg, broken, "TQQQ", now)
         assert v["verdict"] == "NO" and v["ticket"] is None and v["verifier"].get("data_problem"), f"{name} wasn't blocked"
+    v, _, _ = full_path(cfg, texts, "TQQQ", now, vix=(None, None))
+    assert v["verdict"] == "NO" and "VIX" in v["verifier"]["data_problem"], "a grade without VIX wasn't blocked"
     late = now.replace(hour=14, minute=30)
     ok, _ = lg.entry_window(late, cfg)
     assert not ok, "an entry after 2:10 wasn't blocked"
-    return "blocked: " + ", ".join(faults) + ", entry after 2:10"
+    return "blocked: " + ", ".join(faults) + ", no VIX, entry after 2:10"
+
+
+def check_sending(cfg):
+    ts = pd.Timestamp("2026-12-22 10:00", tz=lg.CT)
+    texts, now = replies_at(a_trend(cfg, ts), "TQQQ", cfg, ts)
+    send = lambda **k: full_path(cfg, texts, "TQQQ", now, send_at=now + dt.timedelta(**k))[3]
+    fresh = send(seconds=10)
+    assert len(fresh) == 1 and fresh[0].startswith("GO") and "OCO" in fresh[0], fresh
+    for name, late in (("2.5 minutes later", dict(seconds=150)), ("after the last entry", dict(hours=4, minutes=30))):
+        got = send(**late)
+        assert len(got) == 1 and got[0].startswith("WAIT") and "OCO" not in got[0], f"a ticket went out {name}"
+    return "a fresh ticket goes out whole; an old one, or one after the last entry, doesn't"
 
 
 def check_same_grade(cfg):
@@ -207,28 +246,11 @@ def check_backtest(cfg):
     return "the Dec 22 scalp test reproduces: 1,090 trades at +0.058R after 1c"
 
 
-def settings_problems(cfg):
-    """Mistakes in config.toml that would only show up in the middle of a trading day."""
-    out, sched = [], cfg["schedule"]
-    for what, days, form in (("release", cfg["calendar"]["events"], "%Y-%m-%d %H:%M"), ("closed day", sched["closed_days"], "%Y-%m-%d"),
-                             ("half day", [f"{d} {t}" for d, t in sched["early_close"].items()], "%Y-%m-%d %H:%M")):
-        for x in days:
-            try:
-                dt.datetime.strptime(x, form)
-            except (TypeError, ValueError):
-                out.append(f"{what} {x!r} can't be read")
-    for lane in ("scalp", "pullback", "catalyst"):
-        out += [f"[{lane}] {k} must be above 0" for k in ("max_risk", "max_position") if not cfg[lane].get(k, 0) > 0]
-    names = cfg["tickers"]["bull"] + cfg["tickers"]["inverse"]
-    out += [f"{t} is listed twice" for t in sorted({t for t in names if names.count(t) > 1})]
-    return out + [f"[news] underlying has no entry for {t}" for t in names if t not in cfg["news"]["underlying"]]
-
-
 def check_settings(cfg):
-    bad = settings_problems(cfg)
+    bad = settings.problems(cfg)
     assert not bad, "; ".join(bad)
     broken = dict(cfg, calendar=dict(cfg["calendar"], events=["2027-13-01 07:30"]))
-    assert settings_problems(broken), "a planted bad date wasn't caught"
+    assert settings.problems(broken), "a planted bad date wasn't caught"
     return "dates, limits and tickers in config.toml can be read"
 
 
@@ -238,7 +260,7 @@ def check_trial(cfg):
     return f"scalp rules are still {trial.terms()['scalp_version']}"
 
 
-CHECKS = (check_tests, check_settings, check_rules_text, check_path, check_faults, check_same_grade, check_backtest, check_trial)
+CHECKS = (check_tests, check_settings, check_rules_text, check_path, check_faults, check_sending, check_same_grade, check_backtest, check_trial)
 
 
 def main():

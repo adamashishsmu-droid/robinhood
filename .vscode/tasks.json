@@ -15,7 +15,7 @@
       "command": "python3 scanner.py --skip ${input:ticker} ${input:days}", "problemMatcher": [] },
     { "label": "Unskip a stock", "type": "shell", "command": "python3 scanner.py --unskip ${input:ticker}", "problemMatcher": [] },
     { "label": "Add a position", "type": "shell", "command": "python3 scanner.py --add ${input:addArgs}", "problemMatcher": [] },
-    { "label": "Close a position", "type": "shell", "command": "python3 scanner.py --close ${input:ticker}", "problemMatcher": [] },
+    { "label": "Close a position", "type": "shell", "command": "python3 scanner.py --close ${input:ticker} ${input:exitPrice}", "problemMatcher": [] },
     { "label": "Send test alert", "type": "shell", "command": "python3 scanner.py --test-alert", "problemMatcher": [] },
     { "label": "Update scanner", "type": "shell", "command": "bash update.sh", "problemMatcher": [] },
     { "label": "Watch the log", "type": "shell", "command": "tail -n 40 -f logs/scanner.log", "isBackground": true, "problemMatcher": [] }
@@ -24,6 +24,7 @@
     { "id": "openDashboard", "type": "command", "command": "simpleBrowser.show", "args": "http://localhost:8765/" },
     { "id": "tickers", "type": "promptString", "description": "Tickers Claude checked, separated by spaces (e.g. META DIS)" },
     { "id": "ticker", "type": "promptString", "description": "Ticker" },
+    { "id": "exitPrice", "type": "promptString", "description": "Price you sold at (e.g. 21.48)" },
     { "id": "days", "type": "promptString", "description": "Days to skip", "default": "7" },
     { "id": "addArgs", "type": "promptString",
       "description": "TICKER LANE SHARES ENTRY STOP TARGET (lane: scalp catalyst earnings pullback hold), e.g. NVDA pullback 20 140.10 135.50 150.00" }

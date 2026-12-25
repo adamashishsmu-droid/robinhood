@@ -9,7 +9,10 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --recap         today's progress recap (sent automatically at 2:30 CT)
   python3 scanner.py --positions     open positions with live P&L
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 [2026-12-17]
-  python3 scanner.py --close MUU 18.40   after you sold it (exit price feeds the journal)
+  python3 scanner.py --close MUU 18.40   after you sold it (the price is needed for P&L)
+  python3 scanner.py --remove MUU typed the wrong ticker   takes out a wrong entry (not a sale)
+  python3 scanner.py --records           do the positions and the trade journal agree?
+  python3 scanner.py --records accept compared with Fidelity   repairs them, taking the positions as right
   python3 scanner.py --move-stop UPS 111.47
   python3 scanner.py --watch MU above 806 "MUU recovery level"
   python3 scanner.py --unwatch MU
@@ -30,7 +33,6 @@ import logging
 import subprocess
 import threading
 import time
-import tomllib
 from pathlib import Path
 
 import agents
@@ -44,8 +46,10 @@ import positions as pos
 import research_store
 import rules
 import scorecard
+import settings
 import signals
 import term
+import trial
 import commands
 
 HERE = Path(__file__).parent
@@ -54,16 +58,7 @@ log = logging.getLogger("scanner")
 
 
 def load_cfg():
-    """config.toml, then local.toml on top (your ntfy topic lives there, so updates
-    that replace config.toml never wipe it)."""
-    with open(HERE / "config.toml", "rb") as f:
-        cfg = tomllib.load(f)
-    local = HERE / "local.toml"
-    if local.exists():
-        with open(local, "rb") as f:
-            for section, values in tomllib.load(f).items():
-                cfg.setdefault(section, {}).update(values)
-    return cfg
+    return settings.load(HERE)
 
 
 def money_str(x):
@@ -207,6 +202,7 @@ class Scanner:
         self.retried = set()        # (ticker, lane) given a second review after its data or news couldn't be had
         self._agent_lock = threading.Lock()
         self._start = lambda fn: threading.Thread(target=fn, daemon=True).start()
+        self.clock = lambda: dt.datetime.now(CT)      # what every ticket is checked against right before it's sent
         self._load_agent_memory()
         self.move_cache = {}        # date -> ({ticker: (prev_close, atr)}, {ticker: peak ATR move})
         self.log_path = HERE / "logs" / "scan_log.csv"
@@ -285,11 +281,11 @@ class Scanner:
             log.info("  %-5s %8.2f  %s", r.ticker, r.price, status)
 
         limit = cfg["scalp"].get("daily_loss_limit", 0)
-        lost = pos.realized_today("scalp", now.date()) if limit else 0
+        lost = pos.realized_low("scalp", now.date()) if limit else 0        # its lowest point: a winner doesn't undo it
         if limit and lost <= -limit:
             if push and self._once_today(now, "loss limit", now):
                 alerts.push(cfg, f"Scalp loss limit hit ({money_str(lost)} today)",
-                            f"Realized scalp P&L today is {money_str(lost)}, past the ${limit:,.0f} daily limit. "
+                            f"Realized scalp P&L reached {money_str(lost)} today, past the ${limit:,.0f} daily limit. "
                             "No more scalp setups today. Swings and position alerts keep running.",
                             priority="high", tags="stop_sign")
             log.info("scalps paused: daily loss limit (%s)", money_str(lost))
@@ -302,19 +298,13 @@ class Scanner:
                 continue
             if r.ticket and r.score >= max(need, rules.needed_score(now, cfg, heads_up, r.ticker)) \
                     and self._should_alert(r, now):
-                if heads_up:
-                    title, body = rules.format_heads_up(r, "scalp")
-                else:
-                    body = rules.format_ticket(r, flat_by, cfg["scalp"]["max_risk"])
-                    title = f"{r.ticker} scalp {r.score}/10 - buy {r.ticket['shares']} @ {r.ticket['entry']:.2f}"
-                log.info("TICKET\n%s\n%s", title, body)
+                title, body = self._heads_up(r, "scalp")          # only a review makes a ticket
+                log.info("SETUP\n%s\n%s", title, body)
                 if push:
                     self.last_alert[r.ticker] = (now, r.score)
                     # the scan itself took time, and the cutoffs are checked against the clock
                     if self._send_to_agents(r, "scalp", now + dt.timedelta(seconds=stages.seconds()), flat_by):
                         continue
-                    if agents.go_off(cfg):
-                        title, body = self._heads_up(r, "scalp")
                     alerts.push(cfg, title, body)
         return results
 
@@ -409,9 +399,9 @@ class Scanner:
                         self.last_alert.pop(r.ticker, None)
                 title, body = agents.format_verdict(v, self.cfg, flat_by)
                 log.info("AGENTS %s\n%s", title, body)
-                go = v["verdict"] == "GO" and not agents.go_off(self.cfg)
+                go = agents.actionable(self.cfg, v)
                 # GO buzzes; NO arrives silently (ntfy low priority = no sound)
-                agents.publish(self.cfg, v, title, body, self._push, priority="high" if go else "low",
+                agents.publish(self.cfg, v, title, body, self._push, clock=self.clock, priority="high" if go else "low",
                                tags="white_check_mark" if go else "no_entry_sign")
             except Exception as e:
                 log.exception("agent review failed")
@@ -439,6 +429,22 @@ class Scanner:
         agents.log_event(r.ticker, lane, "daily agent limit reached", now)
         log.info("agents: limit reached, %s %s listed on the dashboard only", r.ticker, lane)
 
+    def check_setup(self, now):
+        """One push a day when the settings, the trade records or the scalp rules can't be used (reviews say NO until it's
+        fixed), and one when a trial review is due."""
+        try:
+            due = trial.review_due(now.date())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            due = None                                       # live_stop already blocks scalps for this
+        if due and self._once_today(now, "review due", now):
+            alerts.push(self.cfg, f"Trial: the {due[0]} review is due", f"It was set for {due[1]}. Run python3 trial.py on the Mac. "
+                        "Scalp GO alerts pause the day after that date until it's decided.", priority="default", tags="scales")
+        bad = agents.setup_problems(self.cfg, "scalp")
+        if bad and self._once_today(now, "setup", now):
+            log.error("no tickets: %s", "; ".join(bad))
+            alerts.push(self.cfg, "Scanner: no GO alerts until this is fixed",
+                        "\n".join(f"- {x}" for x in bad[:6]) + "\nAlerts on what you hold keep running.", tags="warning")
+
     def brief_job(self, now, push=True):
         title, body, ideas = agents.market_brief(self.cfg, now)
         log.info("BRIEF %s\n%s", title, body)
@@ -450,7 +456,8 @@ class Scanner:
             alerts.push(self.cfg, title, body, priority="default", tags="newspaper")
 
     def ideas_job(self, now, push=True):
-        """8:40: the agents review the brief's ideas plus the scanner's lane 2 candidates, one push."""
+        """8:40: the agents review the brief's ideas plus the scanner's lane 2 candidates. Each GO is sent at once with its
+        whole ticket; the summary at the end has no prices."""
         try:
             b = json.loads((HERE / "logs" / "brief_today.json").read_text())
             brief = b["ideas"] if b.get("date") == now.date().isoformat() else []
@@ -468,7 +475,7 @@ class Scanner:
         if not picks:
             log.info("IDEAS: nothing to review")
             return []
-        lines, verdicts, t0 = [], [], time.monotonic()
+        lines, verdicts, sent, t0 = [], [], [], time.monotonic()
         for t, why in picks:
             at = now + dt.timedelta(seconds=time.monotonic() - t0)       # each review takes a minute or more
             if not agents.take_slot(self.cfg, now.date(), kind="idea", now=now)[0]:
@@ -481,18 +488,20 @@ class Scanner:
                 continue
             verdicts.append(v)
             title, body = agents.format_verdict(v, self.cfg)
-            lines.append(title + "\n  " + (v.get("reason") or "")[:200] +
+            if agents.actionable(self.cfg, v):
+                if push and agents.publish(self.cfg, v, title, body, self._push, clock=self.clock, priority="high", tags="white_check_mark"):
+                    sent.append(t)
+                title = f"GO: {t} catalyst {v['score']}/10, " + ("sent as its own alert" if t in sent else
+                                                                 f"no ticket ({v.get('not_sent') or 'it could not be delivered'})")
+            lines.append(title + "\n  " + agents.plain(v.get("reason"))[:200] +
                          "".join(f"\n  Note: {x}" for x in v["verifier"].get("notes", [])[:3]))
         pos.add_checked([v["ticker"] for v in verdicts], 0, now.date())
-        gos = [v for v in verdicts if v["verdict"] == "GO" and not agents.go_off(self.cfg)]
-        title = (f"Morning ideas: {len(gos)} GO" if gos else "Morning ideas: no GO") + \
+        title = (f"Morning ideas: {len(sent)} GO" if sent else "Morning ideas: no GO") + \
             f" ({', '.join(v['ticker'] for v in verdicts) or 'none reviewed'})"
         body = "\n\n".join(lines) + "\n\nThese are now marked checked for today."
         log.info("IDEAS %s\n%s", title, body)
         if push and lines:
-            if self._push(title, body, priority="high" if gos else "low", tags="white_check_mark" if gos else "bulb"):
-                for v in gos:
-                    signals.mark_sent(v, agents.LOGS / "sent.jsonl")
+            self._push(title, body, priority="low", tags="bulb")
         return verdicts
 
     def review_job(self, now, push=True):
@@ -597,8 +606,8 @@ class Scanner:
         """Listen for phone commands (iPhone Shortcuts -> private ntfy topic) when one is set up."""
         if not self.cfg.get("commands", {}).get("topic"):
             return
-        cmd = commands.Commands(self, now_fn, lambda title, body, priority="default":
-                                alerts.push(self.cfg, title, body, priority=priority, tags="robot"))
+        cmd = commands.Commands(self, now_fn, lambda title, body, **k: alerts.push(
+            self.cfg, title, body, **dict(dict(priority="default", tags="robot"), **k)))
         handle = lambda text: threading.Thread(target=cmd.handle, args=(text,), daemon=True).start()
         threading.Thread(target=commands.listen, args=(self.cfg, handle), daemon=True).start()
         log.info("phone commands: listening (status, scan, check, bought, sold, skip, unskip)")
@@ -608,9 +617,11 @@ class Scanner:
         closed day and right after the evening check, so it only runs during market hours."""
         cfg = self.cfg
         step = cfg["schedule"]["scan_every_minutes"]
-        now_fn = now_fn or (lambda: dt.datetime.now(CT))
+        now_fn = self.clock = now_fn or (lambda: dt.datetime.now(CT))
         log.info("scanner started (all lanes)%s; Ctrl+C to stop",
                  ", will stop after the evening check" if until_evening else "")
+        log.info("running commit %s, rules %s, review step %s", signals.commit(), signals.rule_version(cfg, "scalp"),
+                 signals.review_version(cfg))
         self.start_commands(now_fn)
         while True:
             now = now_fn()
@@ -623,6 +634,7 @@ class Scanner:
             if w:
                 at = lambda hhmm: dt.datetime.combine(now.date(), hm(hhmm), tzinfo=CT)
                 self._report_missed(now)
+                self._safe(self.check_setup, now)
                 if w["open"] <= now < w["close"]:       # what you hold comes first
                     self._safe(self.monitor_job, now)
                 if now < w["close"]:
@@ -701,15 +713,13 @@ class Scanner:
         for ln in lines:
             log.info("  %s", ln)
         for r, title, body in tickets:
-            log.info("PULLBACK TICKET\n%s\n%s", title, body)
+            log.info("PULLBACK SETUP\n%s\n%s", title, body)
             key = (now.date(), "pb ticket " + r.ticker)
             if push and key not in self.done:
                 self.done.add(key)
                 if self._send_to_agents(r, "pullback", now):
                     continue
-                if agents.go_off(self.cfg) or self.cfg["alerts"].get("mode", "heads_up") == "heads_up":
-                    title, body = self._heads_up(r, "pullback")
-                alerts.push(self.cfg, title, body)
+                alerts.push(self.cfg, *self._heads_up(r, "pullback"))
         if watch:
             log.info("PULLBACK WATCH\n%s", "\n".join(watch))
         if not tickets:
@@ -838,8 +848,10 @@ def status(s, now):
     cfg = s.cfg
     ok = lambda b: "OK " if b else "!! "
     print(f"Scanner status at {now:%a %b %d %I:%M %p} CT\n")
-    topic = cfg["alerts"]["ntfy_topic"]
-    print(ok("CHANGE-ME" not in topic) + f"Phone alerts: topic {'set' if 'CHANGE-ME' not in topic else 'NOT set (local.toml)'}"
+    topic = settings.has_topic(cfg)
+    bad = agents.setup_problems(cfg, "scalp")
+    print("!! No GO alerts until this is fixed: " + "; ".join(bad) if bad else "OK Settings and scalp rules can be used")
+    print(ok(topic) + f"Phone alerts: topic {'set' if topic else 'NOT set (local.toml)'}"
           f", mode {cfg['alerts'].get('mode', 'heads_up')}")
     import dashboard
     pid = dashboard.scanner_running()     # reads the pid; never touches the lock
@@ -973,7 +985,9 @@ def main():
     ap.add_argument("--recap", action="store_true", help="today's progress recap now (add --push to send it)")
     ap.add_argument("--positions", action="store_true", help="show positions with live P&L")
     ap.add_argument("--add", nargs="+", metavar="X", help="TICKER LANE SHARES ENTRY STOP TARGET [OPENED]")
-    ap.add_argument("--close", nargs="+", metavar="X", help="TICKER [EXIT_PRICE [sure]] after you sold it")
+    ap.add_argument("--close", nargs="+", metavar="X", help="TICKER EXIT_PRICE [sure] after you sold it")
+    ap.add_argument("--remove", nargs="+", metavar="X", help="TICKER WHY: take out a wrong entry (not a sale)")
+    ap.add_argument("--records", nargs="*", metavar="X", help="check the trade records; 'accept WHY' repairs them")
     ap.add_argument("--move-stop", nargs=2, metavar=("TICKER", "PRICE"), help="after you replaced the OCO")
     ap.add_argument("--watch", nargs="+", metavar="X", help="TICKER above|below LEVEL [note]")
     ap.add_argument("--unwatch", metavar="TICKER")
@@ -997,7 +1011,7 @@ def main():
                   logging.FileHandler(HERE / "logs" / "scanner.log")],
     )
     cfg = load_cfg()
-    if "CHANGE-ME" in cfg["alerts"]["ntfy_topic"]:
+    if not settings.has_topic(cfg):
         log.warning("No ntfy topic set: put it in local.toml (see README) or you won't get phone alerts.")
     s = Scanner(cfg)
     now = dt.datetime.now(CT)
@@ -1027,8 +1041,14 @@ def main():
             print_positions(s, now)
         elif args.close:
             pos.close(args.close[0], args.close[1] if len(args.close) > 1 else None, sure=args.close[2:] == ["sure"])
-            print(f"Closed {args.close[0].upper()}" + (f" at {args.close[1]}." if len(args.close) > 1 else
-                  ". Tip: add the exit price (--close TICKER PRICE) so the journal records P&L."))
+            print(f"Closed {args.close[0].upper()} at {args.close[1]}.")
+        elif args.remove:
+            pos.remove(args.remove[0], " ".join(args.remove[1:]))
+            print(f"Removed {args.remove[0].upper()}. It isn't counted as a trade.")
+        elif args.records is not None:
+            if args.records[:1] == ["accept"]:
+                pos.accept(" ".join(args.records[1:]))
+            print("\n".join(pos.problems()) or "The positions and the trade journal agree.")
         elif args.move_stop:
             pos.move_stop(*args.move_stop)
             print(f"{args.move_stop[0].upper()} stop is now {float(args.move_stop[1]):.2f}.")

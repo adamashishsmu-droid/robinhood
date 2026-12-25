@@ -104,7 +104,8 @@ def test_plan_asks_for_enough_bars_across_a_holiday():
 
 
 def test_lane_2_score_is_added_up():
-    news, day = {"catalyst": "Investor day", "earnings_date": "2027-01-26", "sentiment": "neutral"}, dt.date(2026, 12, 22)
+    news, day = {"catalyst": "Investor day", "catalyst_date": "2026-12-28", "catalyst_source": "Company site",
+                 "earnings_date": "2027-01-26", "sentiment": "neutral"}, dt.date(2026, 12, 22)
     row = lambda name, ok: {"name": name, "kind": "x", "pass": ok}
     good = [row(n, True) for n in agents.lane2.CHECKS]
     up = lambda checks, **k: agents.add_up({"checks": checks}, dict(news, **k), day, CFG)
@@ -131,7 +132,7 @@ def test_raw_tool_replies_reach_python(monkeypatch):
     class Out:
         returncode, stderr, stdout = 0, "", "\n".join(map(json.dumps, lines))
     monkeypatch.setattr(agents.subprocess, "run", lambda *a, **k: Out())
-    _, got = agents.call_claude("x", [])
+    _, got = agents.call_claude("x", [agents.AV + "NEWS_SENTIMENT"], builtin="WebSearch")
     assert [(r["name"], r["ok"]) for r in got] == [(agents.AV + "NEWS_SENTIMENT", True), ("WebSearch", True)]
     assert agents.news_status(got) == "web search only"
     assert agents.news_status(got[:1]) == "none"
@@ -144,8 +145,10 @@ def test_news_source_comes_from_the_replies_not_the_model(monkeypatch):
 
 def test_calendar_gap():
     day = dt.date(2027, 1, 4)
-    assert "nothing listed" in agents.calendar_gap({"calendar": {"events": ["2026-12-23 07:30"]}}, day)
-    assert agents.calendar_gap({"calendar": {"events": ["2027-01-08 07:30"]}}, day) == ""
+    cal = lambda *events, through="2027-06-30": {"calendar": {"events": list(events), "covered_through": through}}
+    assert "nothing listed" in agents.calendar_gap(cal("2026-12-23 07:30"), day)
+    assert agents.calendar_gap(cal("2027-01-08 07:30"), day) == ""
+    assert "(not set)" in agents.calendar_gap({"calendar": {"events": ["2027-01-08 07:30"]}}, day)
     assert agents.calendar_gap(CFG, dt.date(2026, 12, 24)) == ""                  # a quiet week isn't a gap
     assert agents.calendar_gap(CFG, dt.date(2027, 1, 28))                         # February still to add
 

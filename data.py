@@ -7,12 +7,15 @@ pass the chart checks, to keep requests low.
 import datetime as dt
 import json
 import logging
+import math
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
+
+import settings
 
 CT = ZoneInfo("America/Chicago")
 log = logging.getLogger("scanner")
@@ -94,8 +97,9 @@ def get_quote(ticker):
 
 
 def vix_change(now=None, today_from=dt.time(8, 45)):
-    """(VIX level, % change vs prior close) or (None, None), also when there's no reading for today yet
-    after `today_from`: yesterday's change would hide today's spike."""
+    """(VIX level, % change vs the close of the trading day before) or (None, None), also when there's no reading for
+    today yet after `today_from`: yesterday's change would hide today's spike. If Yahoo's daily list skips the day
+    before (it dropped Dec 22, 2026), that close comes from the 5-minute bars."""
     now = now or dt.datetime.now(CT)
     try:
         closes = get_bars(["^VIX"], interval="1d", period="5d")["^VIX"]["close"]
@@ -104,7 +108,19 @@ def vix_change(now=None, today_from=dt.time(8, 45)):
         if now.weekday() < 5 and now.time() >= today_from and closes.index[-1].date() < now.date():
             log.warning("VIX: the last reading is from %s", closes.index[-1].date())
             return None, None
-        return float(closes.iloc[-1]), float(closes.iloc[-1] / closes.iloc[-2] - 1) * 100
+        level, before = float(closes.iloc[-1]), settings.last_session(closes.index[-1].date(), settings.load()["schedule"])
+        if closes.index[-2].date() == before:
+            prior = float(closes.iloc[-2])
+        else:
+            five = get_bars(["^VIX"], interval="5m", period="5d").get("^VIX")
+            five = five["close"][five.index.date == before] if five is not None else []
+            if not len(five):
+                log.warning("VIX: no close for %s", before)
+                return None, None
+            prior = float(five.iloc[-1])
+        if not (math.isfinite(level) and math.isfinite(prior) and level > 0 and prior > 0):
+            return None, None
+        return level, (level / prior - 1) * 100
     except Exception as e:
         log.warning("VIX failed: %s", e)
         return None, None
@@ -181,7 +197,7 @@ def headlines(tickers, now, days=3, limit=25, timeout=8):
     """Yahoo headlines from the last few days, or None if Yahoo gave no news for any of the tickers.
     {"rows": [{"ticker", "time", "title", "source"}], newest first, "reached": [tickers], "failed": [tickers],
      "since": {ticker: oldest time covered}, only for a list that doesn't go back the full `days`}
-    A ticker Yahoo has no articles for counts as failed. `timeout` is for all of them together."""
+    A ticker Yahoo has no articles for counts as failed, so "reached" with no rows means a quiet few days. `timeout` is for all of them together."""
     jobs = {t: _NEWS_POOL.submit(_news, t) for t in dict.fromkeys(tickers)}
     wait(jobs.values(), timeout=timeout)
     out = dict(rows=[], reached=[], failed=[], since={})
@@ -199,6 +215,8 @@ def headlines(tickers, now, days=3, limit=25, timeout=8):
             try:
                 c = r["content"]
                 at = dt.datetime.fromisoformat(c["pubDate"].replace("Z", "+00:00")).astimezone(CT)
+                if at > now:                       # a wrong date says nothing about today's news
+                    continue
                 rows.append((at, dict(ticker=t, time=f"{at:%Y-%m-%d %H:%M}", title=" ".join(c["title"].split())[:200],
                                       source=str((c.get("provider") or {}).get("displayName") or "Yahoo"))))
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -208,7 +226,7 @@ def headlines(tickers, now, days=3, limit=25, timeout=8):
             continue
         out["reached"].append(t)
         rows.sort(key=lambda x: x[0], reverse=True)
-        recent = [x for x in rows if dt.timedelta(0) <= now - x[0] <= dt.timedelta(days=days)]
+        recent = [x for x in rows if now - x[0] <= dt.timedelta(days=days)]
         kept = recent[:limit]
         if kept and (len(recent) > limit or now - rows[-1][0] < dt.timedelta(days=days)):
             out["since"][t] = kept[-1][1]["time"]

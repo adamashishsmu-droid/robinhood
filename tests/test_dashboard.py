@@ -62,6 +62,8 @@ def test_buttons_change_positions_file(tmp_path, monkeypatch):
                                         "entry": "100", "stop": "95", "target": "110"}, ck)
     assert "NVDA" in pos.held_tickers(pos.load(p))
     app.handle("POST", "/api/close", {}, {"from": "page", "ticker": "NVDA"}, ck)
+    assert "NVDA" in pos.held_tickers(pos.load(p))                  # an empty price is not a sale
+    app.handle("POST", "/api/remove", {}, {"from": "page", "ticker": "NVDA", "reason": "wrong ticker"}, ck)
     assert "NVDA" not in pos.held_tickers(pos.load(p))
     s, h, _ = app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "x"}, ck)
     assert "Error" in h["Location"]

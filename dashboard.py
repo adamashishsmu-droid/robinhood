@@ -230,6 +230,7 @@ def _today_jsonl(name, today):
 def agent_reviews_html(cfg, today, now=None):
     """Today's agent verdicts with every check, the budget, and setups that weren't reviewed."""
     import agents
+    import desk_store
     import scanner
     e = html.escape
     now = now or dt.datetime.now(scanner.CT)
@@ -247,13 +248,15 @@ def agent_reviews_html(cfg, today, now=None):
             f"<span>swings {u['by_kind'].get('swing', 0)} · ideas {u['by_kind'].get('idea', 0)}/{b['idea']}</span></div>")
     cards = []
     verdicts = _today_jsonl("verdicts.jsonl", today)
+    sent = desk_store.shown(LOGS)                   # a GO is shown as one only if its ticket went out
     reviewed = {}                                   # (ticker, lane) -> time of its latest review
     for v in verdicts:
         reviewed[(v["ticker"], v["lane"])] = max(reviewed.get((v["ticker"], v["lane"]), ""), v["time"])
     for v in reversed(verdicts):
         info = v.get("verdict") == "GO" and agents.info_only(cfg, v["lane"])
         test = v.get("verdict") == "GO" and not info and agents.go_off(cfg)
-        go = v.get("verdict") == "GO" and not info and not test
+        wait = v.get("verdict") == "GO" and not info and not test and (agents.waits(v) or v.get("review_id") not in sent)
+        go = v.get("verdict") == "GO" and not info and not test and not wait
         rows = "".join(
             f"<tr><td><span class='tag {'must' if c.get('kind') == 'MUST' else 'grade'}'>{e(str(c.get('kind', '')))}</span></td>"
             f"<td>{e(str(c.get('name', '')))}</td><td>{e(str(c.get('value', '')))}</td>"
@@ -261,16 +264,20 @@ def agent_reviews_html(cfg, today, now=None):
             for c in v.get("verifier", {}).get("checks", []))
         n, k = v.get("news", {}), v.get("ticket")
         extra = []
-        if k and not test:
-            extra.append(f"<b>Ticket:</b> {k['shares']} @ {k['entry']:.2f}, stop {k['stop']:.2f}, target {k['target']:.2f}, "
+        if k and not test and not wait:
+            extra.append(f"<b>{'Levels' if info else 'Ticket'}:</b> {k['shares']} @ {k['entry']:.2f}, stop {k['stop']:.2f}, target {k['target']:.2f}, "
                          f"risk ${k['risk']:,.2f}")
+        if wait:
+            extra.append("<b>Ticket:</b> none to use: it wasn't sent, or it was called back.")
+        elif go and sent[v["review_id"]] == "unsure":
+            extra.append("The phone service didn't answer, so this may not have reached you.")
         for label, key in (("Catalyst", "catalyst"), ("Earnings", "earnings_date"), ("News", "summary")):
             if n.get(key):
                 extra.append(f"<b>{label}:</b> {e(str(n[key]))}")
         extra += [f"<b>Note:</b> {e(str(x))}" for x in v.get("verifier", {}).get("notes", [])]
         extra += [f"<b>Flag:</b> {e(str(f))}" for f in v.get("problems", []) + n.get("red_flags", [])]
         cards.append(f"""<details class='alert k-{'go' if go else 'no'}'><summary>
-  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'TEST ONLY' if test else 'NO'}</span>
+  <span class=a-time>{e(v['time'][11:16])}</span><span class=a-kind>{'GO' if go else 'INFO' if info else 'TEST ONLY' if test else 'WAIT' if wait else 'NO'}</span>
   <span class=a-title>{e(v['ticker'])} {e(v['lane'])} {v.get('score', '?')}/10 · {e(v.get('reason', '')[:140])}</span></summary>
   <div class=review>{'<div class=table-wrap><table class=ledger><tbody>' + rows + '</tbody></table></div>' if rows else ''}
   {''.join(f'<p class=sub>{x}</p>' for x in extra)}
@@ -507,10 +514,12 @@ class App:
         if name == "close":
             t = tickers(f.get("ticker"))[0]
             x = (f.get("exit") or "").strip()
-            if x:
-                float(x)
-            pos.close(t, x or None, path=p)
-            return f"Sold {t}" + (f" at {float(x):.2f}. Logged in the journal and ledger." if x else ".")
+            pos.close(t, x, path=p)
+            return f"Sold {t} at {float(x):.2f}. Logged in the journal and ledger."
+        if name == "remove":
+            t = tickers(f.get("ticker"))[0]
+            pos.remove(t, f.get("reason"), path=p)
+            return f"Removed {t}. It isn't counted as a trade."
         if name == "move-stop":
             t = tickers(f.get("ticker"))[0]
             pos.move_stop(t, float(f.get("stop")), path=p)
@@ -603,6 +612,8 @@ class App:
     <form method=post action=/api/close class=inline-form onsubmit="return confirm('Record {e(t)} as sold? Do this after it fills on Fidelity.')">
       <input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
       <input name=exit placeholder="Exit price" inputmode=decimal required><button class=ghost>Sold it</button></form>
+    <form method=post action=/api/remove class=inline-form><input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
+      <input name=reason placeholder="Wrong entry? Say why" required><button class=ghost>Remove</button></form>
     {f"""<form method=post action=/api/move-stop class=inline-form><input type=hidden name=from value=page>
       <input type=hidden name=ticker value='{e(t)}'><input name=stop placeholder="New stop" inputmode=decimal required>
       <button class=ghost>Move stop</button></form>""" if p['stop'] > 0 else ""}

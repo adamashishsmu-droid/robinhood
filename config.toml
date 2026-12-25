@@ -45,6 +45,9 @@ events = [
     "2027-01-27 13:00",          # Fed decision
 ]
 quiet_minutes_before = 15
+# Every CPI, jobs report and Fed decision through this day is listed above. After it, a release can only be ruled
+# out by the news check, so add the next ones and move this date.
+covered_through = "2027-01-31"
 
 [market]
 index_etfs = ["SPY", "QQQ"]
@@ -129,7 +132,8 @@ max_risk = 300.0
 max_position = 10000.0
 earnings_buffer_days = 7
 max_names = 8
-time_stop_days = 7
+time_stop_days = 7               # trading days; the catalyst must fall inside them and earnings after them
+min_score = 8
 entry_cushion = 0.05
 stop_atr = 1.0                   # stop this many daily ATRs under the entry
 target_r = 2.0                   # target this many times the risk

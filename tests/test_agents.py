@@ -47,7 +47,7 @@ def test_risk_manager_math():
 def graded(musts=True, score=8, **extra):
     """Stands in for live_grades.grade: a finished Python grade."""
     return lambda cfg, ticker, lane, now: dict(
-        price=111.43, score=score, musts_pass=musts, entry=111.47, stop=106.33, target=121.30, grader="python",
+        quote=dict(bid=111.42, ask=111.43, time=now.isoformat()), price=111.43, score=score, musts_pass=musts, entry=111.47, stop=106.33, target=121.30, grader="python",
         checks=[{"name": "Pullback depth", "kind": "GRADE", "value": "51%", "pass": False}], summary="ok", **extra)
 
 
@@ -56,7 +56,8 @@ def fake_runner(verdict="GO", score=8):
         if "News and catalyst" in prompt:
             assert "WebSearch" in tools and builtin == "WebSearch"
             return {"catalyst": "Investor day" if "(catalyst lane)" in prompt else None, "earnings_date": "2027-01-26",
-                    "sentiment": "neutral", "red_flags": [], "blocks": [], "news_source": "news feed"}
+                    "sentiment": "neutral", "red_flags": [], "blocks": [], "news_source": "news feed", "catalyst_date": "2026-12-28", "catalyst_source": "Company site",
+                    "checked": dict(halt="clear", offering="clear", release="clear", earnings="clear")}
         assert tools == []                                               # orchestrator gets no tools
         return {"verdict": verdict, "score": score, "reason": "Passes all musts on Robinhood data."}
     return run
@@ -78,7 +79,7 @@ def test_asked_for_pullback_check_is_info_only(tmp_path, monkeypatch):
     v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner(), book=EMPTY, grader=graded())
     title, body = agents.format_verdict(v, CFG)
     assert title == "Info only: UPS pullback 8/10, passes the rules (unproven)"
-    assert body.startswith("Not a buy signal") and "Buy 58" not in body and "stop 106.33" in body
+    assert body.startswith("Not a buy signal") and "Buy 58" not in body and "106.33" not in body
     assert agents.info_only({}, "pullback") and not agents.info_only(CFG, "scalp")       # missing setting = off
 
 
@@ -202,6 +203,8 @@ def test_no_is_silent_go_buzzes(tmp_path, monkeypatch):
     s._send_to_agents(res("TZA", 8), "scalp", NOW.replace(hour=9))
     assert pushes[-1][1] == "low"
     s, pushes, _, _ = handoff(tmp_path / "b", monkeypatch, verdict="GO")
+    monkeypatch.setattr(agents, "actionable", lambda cfg, v: v["verdict"] == "GO")
+    monkeypatch.setattr(agents, "publish", lambda cfg, v, title, body, send, clock=None, **k: send(title, body, **k))
     s._send_to_agents(res("TZA", 8), "scalp", NOW.replace(hour=9))
     assert pushes[-1][1] == "high"
 
@@ -300,10 +303,10 @@ def test_heartbeat_only_when_configured(monkeypatch):
     assert hits == ["https://hc-ping.com/abc"]
 
 
-def test_rules_met_no_becomes_go(tmp_path, monkeypatch):
+def test_rules_met_no_stays_no(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "LOGS", tmp_path)
     v = agents.review(CFG, "UPS", "pullback", "", NOW, runner=fake_runner("NO"), book=EMPTY, grader=graded())
-    assert v["verdict"] == "GO" and "8/10 rule" in v["reason"]
+    assert v["verdict"] == "NO" and v["ticket"] and not v["problems"]
 
 
 def test_named_rule_break_keeps_no(tmp_path, monkeypatch):

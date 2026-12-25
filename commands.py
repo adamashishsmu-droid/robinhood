@@ -224,8 +224,7 @@ class Commands:
         v = agents.review(cfg, ticker, lane, "requested from the phone", now, source="phone")
         w = sc.windows(now, cfg)
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
-        go = v["verdict"] == "GO" and not agents.info_only(cfg, lane) and not agents.go_off(cfg)
-        agents.publish(cfg, v, title, body, self.push, priority="high" if go else "default")
+        agents.publish(cfg, v, title, body, self.push, clock=self.now_fn, priority="high" if agents.actionable(cfg, v) else "default")
 
     def do_bought(self, ticker, price, shares=None):
         import positions as pos
@@ -273,8 +272,8 @@ class Commands:
             p = open_now[0]
             return self.push(f"Not logged: {ticker} is already open",
                              f"On the desk: {p['shares']} @ {p['entry']:g}, stop {p['stop']:g}, target {p['target']:g}. "
-                             "Fix it on the dashboard (Sold it, then add it again), or send Sold first.")
-        pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), **self.pos_kw())
+                             "Send Sold first. If the entry is wrong, remove it on the dashboard.")
+        pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), plan=go, **self.pos_kw())
         new = next(p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker)
         if new.get("signal") == "own":
             notes.append("Logged as your own idea.")

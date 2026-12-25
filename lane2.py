@@ -182,10 +182,7 @@ def grade_replies(texts, cfg, ticker, now, vix_change, filed):
     live = {t: lg._live_window(bars, t, last[t], now) for t in idx}
     lg._live_window(bars, ticker, last[ticker], now)         # today's range comes from these, so they must be fresh
     for t in idx + [ticker]:
-        b = bars[(t, "5minute")]
-        if not b.loc[b.index.date == now.date(), "volume"].sum() > 0:
-            raise lg.DataProblem(f"no {t} volume today, so there's no VWAP")
-        data_checks._check_gaps(t, raw[(t, "5minute")], cfg, now)
+        data_checks.check_today(t, bars, raw, cfg, now)
     first = bars[(ticker, "5minute")].index
     if first[first.date == now.date()][0].time() != dt.time(8, 30):
         raise lg.DataProblem(f"the {ticker} bars don't start at the open")     # today's range would be too small
@@ -199,7 +196,8 @@ def grade_replies(texts, cfg, ticker, now, vix_change, filed):
     score = 10 - sum(not ok for _, ok, _ in grades)
     return lg._result(price, musts, grades, score, entry, stop, target,
                       f"{score}/10 before the news, market {market}" + (f", failed MUST: {', '.join(fails)}" if fails else ""),
-                      market=market, risk_scale=0.5 if spike else 1.0, notes=notes)
+                      market=market, risk_scale=0.5 if spike else 1.0, notes=notes, quote={k: book[k] for k in ("bid", "ask", "time")},
+                      data=data_checks.source(texts, ticker, now))
 
 
 def grade(cfg, ticker, now, fetcher=fetch, clock=None):

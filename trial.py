@@ -6,6 +6,7 @@
 """
 import argparse
 import datetime as dt
+import decimal
 import json
 import math
 import os
@@ -32,6 +33,23 @@ def frozen_problem(cfg, t):
         "Undo the change, or restart the trial: new version and new dates in trial.toml")
 
 
+def _over_ask(x):
+    """Exact cents a fill was over the ask: 50.03 - 50.01 is 2, not 2.0000000000024."""
+    d = lambda v: decimal.Decimal(str(v))
+    return (d(x["entry"]) - d(x["plan_ask"])) * 100
+
+
+def _slip_stop(linked, t):
+    """The first median over the limit once there are enough fills, or None. Judged as each fill came in, so better
+    fills later don't undo it."""
+    cents = [_over_ask(x) for x in linked]
+    for n in range(t["min_fills"], len(cents) + 1):
+        typical = statistics.median(cents[:n])
+        if typical > t["max_median_slip_cents"]:
+            return dict(median=float(typical), fills=n)
+    return None
+
+
 def fills(trades, t, opened=(), until="9999"):
     """Real scalps closed since the trial began. Trades opened before it are left out.
     Slippage is known at the buy, so it counts from `opened` without waiting for the sale."""
@@ -39,7 +57,8 @@ def fills(trades, t, opened=(), until="9999"):
                          and x.get("date", "") <= until]
     rows = mine(trades)
     day, night = [x for x in rows if not x.get("overnight")], [x for x in rows if x.get("overnight")]
-    slips = [round((x["entry"] - x["plan_ask"]) * 100, 1) for x in mine(opened) if x.get("plan_ask")]
+    linked = [x for x in mine(opened) if x.get("plan_ask")]
+    slips = [round((x["entry"] - x["plan_ask"]) * 100, 1) for x in linked]
     r = [x["r"] for x in day if x.get("r") is not None]
     total = worst = 0.0                 # the lowest the running total has been: later winners don't undo a stop
     for x in rows:
@@ -48,24 +67,29 @@ def fills(trades, t, opened=(), until="9999"):
     return dict(n=len(rows), worst=round(worst, 2), pnl=round(sum(x["pnl"] for x in rows), 2), own=sum(x.get("signal", "own") == "own" for x in rows),
                 overnight=len(night), overnight_pnl=round(sum(x["pnl"] for x in night), 2), with_r=len(r),
                 avg_r=round(sum(r) / len(r), 2) if r else None, slips=len(slips),
-                median_slip=statistics.median(slips) if slips else None)
+                median_slip=statistics.median(slips) if slips else None,
+                slip_stop=_slip_stop(linked, t))
 
 
 def stops(f, t):
     out = []
     if f["worst"] <= -t["max_loss"]:
         out.append(f"real scalps lost ${-f['worst']:,.2f} (limit ${t['max_loss']:,.0f})")
-    if f["slips"] >= t["min_fills"] and f["median_slip"] > t["max_median_slip_cents"]:
-        out.append(f"the typical fill is {f['median_slip']:.0f}c over the ask (limit {t['max_median_slip_cents']}c)")
+    if f["slip_stop"]:
+        out.append(f"the typical fill was {round(f['slip_stop']['median'], 2):g}c over the ask after {f['slip_stop']['fills']} fills "
+                   f"(limit {t['max_median_slip_cents']}c)")
     return out
 
 
 def _decisions(t, path=None):
     """What this rule version's trial has already decided. A decision is written once and never changed."""
     try:
-        return json.loads(Path(path or DECISIONS).read_text()).get(t["scalp_version"], {})
+        kept = json.loads(Path(path or DECISIONS).read_text()).get(t["scalp_version"], {})
     except FileNotFoundError:
         return {}
+    if not isinstance(kept, dict):
+        raise ValueError("not a list of decisions")
+    return kept
 
 
 def _write(path, every):
@@ -107,19 +131,45 @@ def undo_stop(why, book=pos.PATH, path=None):
         _write(path, every)
 
 
-def live_stop(book=pos.PATH, path=None):
-    """Why no more scalps may be recommended, or "". Every scalp review asks this. A stop is permanent."""
+def _review_stop(kept):
+    """A review that said to stop does so by itself, even if a crash came before the stop was saved too."""
+    for name, good in (("interim", ("Continue",)), ("final", ("PASS",))):
+        if name in kept and not kept[name]["decision"].startswith(good):
+            return f"{name} review: {kept[name]['decision']}"
+    return ""
+
+
+def review_due(today, path=None):
+    """The review that has come due and isn't decided yet, as ("interim" or "final", its date), or None."""
     t = terms()
+    kept = _decisions(t, path)
+    return next(((n, t[f"{n}_review"]) for n in ("interim", "final")
+                 if n not in kept and today.isoformat() >= t[f"{n}_review"] and "stop" not in kept), None)
+
+
+def live_stop(book=pos.PATH, path=None, today=None):
+    """Why no more scalps may be recommended, or "". Every scalp review asks this. A stop is permanent. An undecided
+    review or damaged records also pause them, until that's dealt with; neither is saved as a decision."""
     try:
+        t = terms()
         kept = _decisions(t, path)
         if "stop" not in kept:
+            said = _review_stop(kept)
+            if said:
+                return said
+            bad = pos.problems(book)
+            if bad:
+                return f"the trade records need a look first: {bad[0]}"
+            due = review_due(today or dt.date.today(), path)
+            if due and (today or dt.date.today()).isoformat() > due[1]:
+                return f"the {due[0]} review was due {due[1]} and isn't decided: run python3 trial.py"
             why = stops(fills(pos.journal(book), t, pos.opened_trades(book)), t)
             if not why:
                 return ""
             return keep(t, "stop", {"why": "; ".join(why), "on": dt.date.today().isoformat(), "by": "limit"}, path)["why"]
         return kept["stop"]["why"]
-    except (OSError, ValueError, KeyError) as e:
-        return f"its saved decisions can't be read ({type(e).__name__})"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return f"the trial's files can't be read ({type(e).__name__})"
 
 
 def cost(f, t):
@@ -238,10 +288,10 @@ def main():
         if name in kept:
             print(f"Decided {kept[name]['decided'][:10]}, {name} review: {kept[name]['decision']}")
     if stopped:
-        print(f"STOP: {stopped}")
-    elif waiting:
+        print(f"{'STOP' if 'stop' in kept or _review_stop(kept) else 'PAUSED'}: {stopped}")
+    if waiting:                                  # why a review can't be decided, which the pause alone doesn't say
         ap.exit(1, waiting + "\n")
-    elif "final" not in kept:
+    if not stopped and "final" not in kept:
         nxt = "final" if "interim" in kept else "interim"
         due = t[f"{nxt}_review"]
         print(f"Running. Next decision on the edge: {due}." if today.isoformat() < due else "A review is due: run without --fills.")

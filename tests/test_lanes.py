@@ -81,6 +81,7 @@ def test_add_close_roundtrip(book):
     pos.add("muu", "earnings", 60, 16.52, 12.56, 21.48, "2026-12-17", path=book)
     pos.add_watch("MU", "above", 806, "MUU recovery level", path=book)
     data = pos.load(book)
+    assert data["position"][0].pop("id")
     assert data["position"][0] == dict(ticker="MUU", lane="earnings", shares=60, entry=16.52,
                                        stop=12.56, target=21.48, opened="2026-12-17")
     assert data["watch"][0]["above"] == 806.0
@@ -88,7 +89,7 @@ def test_add_close_roundtrip(book):
         pos.add("MUU", "earnings", 1, 1, 1, 1, path=book)
     with pytest.raises(ValueError):
         pos.add("X", "options", 1, 1, 1, 1, path=book)
-    pos.close("MUU", path=book)
+    pos.close("MUU", 18.40, path=book)
     assert pos.load(book)["position"] == []
 
 
@@ -216,7 +217,7 @@ def test_day_recap_content(tmp_path):
     p = tmp_path / "positions.toml"
     pos.add("AMAT", "hold", 15, 401.60, 0, 0, "2026-11-20", path=p)
     pos.add("NVDA", "pullback", 10, 100, 95, 110, path=p)
-    pos.close("NVDA", path=p)
+    pos.remove("NVDA", "wrong entry", path=p)
     book = pos.load(p)
     trades = pos.trades_on(dt.date.today(), path=p)
     assert [a for a, _ in trades] == ["opened", "opened", "closed"]
