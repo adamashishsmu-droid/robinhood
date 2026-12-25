@@ -3,7 +3,11 @@ logs/trades.jsonl, written first. Each trade has an id in both, so problems() ca
 
 Add or close with the command line instead of editing by hand:
   python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48
-  python3 scanner.py --close MUU 21.48
+  python3 scanner.py --close MUU 21.48          all of it, or a part: --close MUU 21.48 20
+  python3 scanner.py --add-more MUU 16.40 20
+
+A trade bought or sold in pieces stays one trade: "opened", then "bought_more" and "sold_part" for each piece, then one
+"closed" line with the average prices and the whole P&L. Daily loss limits count each piece the day it's sold.
 """
 import contextlib
 import datetime as dt
@@ -69,6 +73,7 @@ def _val(v):
 
 
 def save(data, path=PATH):
+    path = Path(path).resolve()                    # a release folder only links to this file: write to the real one
     out = ["# Open positions and price watches. Use scanner.py --add / --close to change.", ""]
     if "trades_logged" in data:                    # how many journal lines there should be, so a lost one is noticed
         out += [f"trades_logged = {int(data['trades_logged'])}", ""]
@@ -137,6 +142,8 @@ def _log_trade(path, data, action, p, **extra):
             data["trades_logged"] = len(rows) + len(bad)
         except OSError:
             pass
+    if action in ("opened", "bought_more", "sold_part", "closed"):
+        extra.setdefault("fill", secrets.token_hex(4))
     _append(path, {"date": dt.date.today().isoformat(), "time": f"{dt.datetime.now():%H:%M:%S}", "action": action, **p, **extra})
     data["trades_logged"] = data.get("trades_logged", 0) + 1
 
@@ -145,7 +152,39 @@ def _is(row, p):
     """True if this journal row is about this position. Trades from before ids are matched by their numbers."""
     if p.get("id") or row.get("id"):
         return row.get("id") == p.get("id")
-    return all(row.get(k) == p.get(k) for k in ("ticker", "entry", "shares", "opened"))
+    first = lambda r: (r.get("ticker"), r.get("first_entry", r.get("entry")), r.get("first_shares", r.get("shares")), r.get("opened"))
+    return first(row) == first(p)
+
+
+def _count(rows, p):
+    """(shares this position has by the journal, the last buy or sale of a part), or (None, None) if it isn't there."""
+    n = last = None
+    for r in rows:
+        if not _is(r, p):
+            continue
+        step = {"bought_more": r.get("added", 0), "sold_part": -r.get("sold", 0)}.get(r["action"])
+        if r["action"] in ("opened", "adjusted"):
+            n, last = r["shares"], None
+        elif r["action"] == "closed":
+            n = last = None
+        elif step is not None and n is not None:
+            n, last = n + step, r
+    return n, last
+
+
+def _unfinished(rows, p):
+    """The buy or sale of a part that's in the journal but not in the book, because the Mac stopped in between. Or None."""
+    n, last = _count(rows, p)
+    if last is None or n == p["shares"]:
+        return None
+    before = n - last["added"] if last["action"] == "bought_more" else n + last["sold"]
+    return last if before == p["shares"] else None
+
+
+def _again(r):
+    more = r["action"] == "bought_more"
+    return (f"the {'buy' if more else 'sale'} of {r['added' if more else 'sold']} {r['ticker']} is in the journal but not in the book. Record it again: "
+            f"python3 scanner.py {'--add-more' if more else '--close'} {r['ticker']} {r['price' if more else 'exit']!r} {r['added' if more else 'sold']}")
 
 
 def _unsold(rows):
@@ -183,6 +222,11 @@ def problems(path=PATH):
     out += [f"{t} was sold in the journal, but is still held: record the sale again" for i, t in book.items() if i in closed]
     out += [f"{t} was bought in the journal, but isn't held: record the buy again" for i, t in opened.items()
             if i not in closed and i not in book]
+    for t, p in held:
+        n, last = _count(rows, p)
+        if n is not None and n != p["shares"]:
+            stuck = _unfinished(rows, p)
+            out.append(_again(stuck) if stuck else f"{t}: the book says {p['shares']} shares, the journal {n}")
     return out
 
 
@@ -203,6 +247,9 @@ def accept(why, path=PATH):
         raise ValueError(f"{r['ticker']} was bought on {r['opened']} and is neither held nor sold in the records. Put it back with: python3 scanner.py "
                          f"--add {r['ticker']} {r['lane']} {r['shares']} {r['entry']} {r['stop']} {r['target']}   Then record the sale with "
                          f"--close {r['ticker']} PRICE, or take it out with --remove {r['ticker']} WHY if you never bought it")
+    stuck = next(filter(None, (_unfinished(rows, p) for p in data["position"])), None)
+    if stuck:
+        raise ValueError(_again(stuck))
     f = _journal(path)
     if bad:
         f.with_name(f"trades-damaged-{dt.datetime.now():%Y%m%d-%H%M%S}.jsonl").write_bytes(f.read_bytes())
@@ -214,6 +261,25 @@ def accept(why, path=PATH):
     for p in data["position"]:
         if p.get("id") and p["id"] not in opened:
             _log_trade(path, data, "opened", p, late=why)
+        n = _count(rows, p)[0]
+        if n is None or n == p["shares"]:
+            continue
+        if "bought" in p and p["bought"] - p["gone"] == p["shares"]:       # the book adds up, so a piece is missing from the journal
+            mine = [r for r in rows if _is(r, p)]
+            total = lambda action, count, price: sum(r[count] * r[price] for r in mine if r["action"] == action)
+            if n > p["shares"]:
+                sold = n - p["shares"]
+                _log_trade(path, data, "sold_part", p, late=why, sold=sold, exit=round((p["got"] - total("sold_part", "sold", "exit")) / sold, 6),
+                           pnl=round(p["taken"] - sum(r["pnl"] for r in mine if r["action"] == "sold_part"), 2))
+            else:
+                more_ = p["shares"] - n
+                first = p["first_entry"] * p["first_shares"]
+                _log_trade(path, data, "bought_more", p, late=why, added=more_,
+                           price=round((p["paid"] - first - total("bought_more", "added", "price")) / more_, 6))
+            continue
+        if "bought" in p:                                                  # the count was changed by hand
+            p.update(bought=p["bought"] + p["shares"] - n, paid=p["paid"] + (p["shares"] - n) * p["entry"])
+        _log_trade(path, data, "adjusted", p, why=why)
     _log_trade(path, data, "checked", {"why": why})
     save(data, path)
 
@@ -229,7 +295,7 @@ def _ledger(path, text):
 
 
 @_one_at_a_time
-def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH, plan="recent"):
+def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH, plan="recent", ref=None):
     """Record a buy. plan is the GO it came from, None for your own idea, or "recent" to look for one."""
     if lane not in LANES:
         raise ValueError(f"lane must be one of {', '.join(LANES)}")
@@ -255,12 +321,12 @@ def add(ticker, lane, shares, entry, stop, target, opened=None, path=PATH, plan=
     if before:                                      # a crash came between the journal and the book: finish that buy
         now = {k: p[k] for k in ("stop", "target")}
         p.clear()                                   # its first date and the GO it came from stay
-        p.update({k: v for k, v in before.items() if k not in ("action", "date", "time", "late")}, **now)
+        p.update({k: v for k, v in before.items() if k not in ("action", "date", "time", "late", "fill", "ref")}, **now)
         data["trades_logged"] = max(data.get("trades_logged", 0), len(rows))
     else:
         p["id"] = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{ticker}-{secrets.token_hex(3)}"
         try:
-            _log_trade(path, data, "opened", p)
+            _log_trade(path, data, "opened", p, **({"ref": ref} if ref else {}))
         except OSError:                             # what you hold matters more: keep it, and problems() says so
             log.error("couldn't write the %s buy to the trade journal", ticker)
     save(data, path)
@@ -284,16 +350,34 @@ def r_multiple(p, exit_price):
     return None, None
 
 
+PIECES = ("bought", "gone", "paid", "got", "taken", "parts")        # running totals of a trade done in pieces
+
+
+def _in_pieces(p):
+    """Start the running totals: shares bought and sold, what they cost and brought in, and the P&L taken so far."""
+    if "bought" not in p:
+        p.update(first_entry=p["entry"], first_shares=p["shares"], bought=p["shares"], gone=0, paid=round(p["entry"] * p["shares"], 6),
+                 got=0.0, taken=0.0, parts=0)
+    return p
+
+
 def _closed(p, exit_price):
-    """(journal record, ledger line) for a position being closed."""
-    rec = dict(p)
+    """(journal record, ledger line) for a position being closed. One done in pieces is recorded whole, at its average
+    prices; pnl_last is what this last piece added."""
+    rec = {k: v for k, v in p.items() if k not in PIECES}
+    last = p["shares"], exit_price
     rec["exit"] = exit_price
     rec["pnl"] = round((exit_price - p["entry"]) * p["shares"], 2)
+    if "bought" in p:
+        got = p["got"] + exit_price * p["shares"]
+        rec.update(shares=p["bought"], entry=round(p["paid"] / p["bought"], 6), exit=round(got / p["bought"], 6), pnl=round(got - p["paid"], 2))
+        rec.update(pnl_last=round(rec["pnl"] - p["taken"], 2), shares_last=last[0], exit_last=exit_price)
+    p, exit_price = rec, rec["exit"]
     rec["r"], basis = r_multiple(p, exit_price)
     if basis:
         rec["r_basis"] = basis
     if p.get("plan_ask"):
-        rec["slip_cents"] = round((p["entry"] - p["plan_ask"]) * 100, 1)
+        rec["slip_cents"] = round((p.get("first_entry", p["entry"]) - p["plan_ask"]) * 100, 1)
     if p["lane"] == "scalp":
         rec["overnight"] = p["opened"] != dt.date.today().isoformat()
     r_txt = f", {rec['r']:+.2f}R" + (" vs the planned stop" if basis == "plan" else "") if rec["r"] is not None else ""
@@ -327,8 +411,9 @@ def _finish(path, data, gone, record):
 
 
 @_one_at_a_time
-def close(ticker, exit_price, path=PATH, sure=False):
-    """Record a sale at the price you got: P&L and R go to the journal. A wrong entry is taken out with remove()."""
+def close(ticker, exit_price, path=PATH, sure=False, shares=None, ref=None):
+    """Record a sale at the price you got: P&L and R go to the journal. shares: how many, when it isn't all of them.
+    ref: the phone message it came from, so the same one can't sell twice. A wrong entry is taken out with remove()."""
     if not str(exit_price or "").strip():
         raise ValueError(f"nothing saved: give the price you sold {ticker.upper()} at. To take out a wrong entry instead, run: "
                          f"python3 scanner.py --remove {ticker.upper()} WHY")
@@ -336,14 +421,92 @@ def close(ticker, exit_price, path=PATH, sure=False):
     data = load(path)
     gone = _find(ticker, data)
     for p in gone:                      # a slipped decimal would put a huge false loss in the journal and the trial
-        off = abs(x / p["entry"] - 1) if p["entry"] else 0
-        if off > (0.25 if p["lane"] == "scalp" else 0.6) and not sure:
-            raise ValueError(f"nothing saved: {x:g} is {off:.0%} away from your {p['entry']:g} entry. If it's right, run: "
-                             f"python3 scanner.py --close {p['ticker']} {x:g} sure")
-    _finish(path, data, gone, lambda p: _closed(p, x)[0])
+        _likely(p, x, sure, f"--close {p['ticker']} {x!r}" + (f" {shares}" if shares is not None else ""))
+    rows = _seen(path)
+    held, stuck = gone[0]["shares"], _unfinished(rows, gone[0])
+    n = held if shares is None else _whole(shares)
+    if n > held:
+        raise ValueError(f"nothing saved: you hold {held} {gone[0]['ticker']}, not {n}")
+    again = stuck and stuck["action"] == "sold_part" and (stuck["sold"], stuck["exit"]) == (n, x)
+    if stuck and not again:
+        raise ValueError("nothing saved: " + _again(stuck))
+    if not again and _done(rows, ref) and not any(r["action"] == "closed" and _is(r, gone[0]) for r in rows):
+        return data
+    if n < held:
+        return _part(path, data, gone[0], "sold_part", n, x, None if again else ref or "", rows)
+    _finish(path, data, gone, lambda p: dict(_closed(p, x)[0], **({"ref": ref} if ref else {})))
     for p in gone:
         _ledger(path, _closed(p, x)[1])
     return data
+
+
+def _whole(shares):
+    n = float(shares)
+    if n != int(n) or n < 1:
+        raise ValueError("shares must be a whole number above 0")
+    return int(n)
+
+
+def _done(rows, ref):
+    return bool(ref) and any(r.get("ref") == ref for r in rows)
+
+
+def recorded(ref, path=PATH):
+    """"whole" if the trade from this message is in the journal and the book, "half" if the Mac stopped between the two, else ""."""
+    rows = _seen(path)
+    r = next((r for r in rows if ref and r.get("ref") == ref), None)
+    if not r:
+        return ""
+    held = next((p for p in load(path)["position"] if _is(r, p)), None)
+    if r["action"] == "opened":
+        return "whole" if held or any(x["action"] == "closed" and _is(x, r) for x in rows) else "half"
+    if r["action"] == "closed":
+        return "half" if held else "whole"
+    return "half" if held and _unfinished(rows, held) is r else "whole"
+
+
+def _likely(p, x, sure, command):
+    off = abs(x / p["entry"] - 1) if p["entry"] else 0
+    if off > (0.25 if p["lane"] == "scalp" else 0.6) and not sure:
+        raise ValueError(f"nothing saved: {x:g} is {off:.0%} away from your {p['entry']:g} entry. If it's right, run: "
+                         f"python3 scanner.py {command} sure")
+
+
+def _part(path, data, p, action, n, x, ref, rows):
+    """Record one piece: journal first, then the book. ref None means the journal has it already, from before a crash."""
+    _in_pieces(p)
+    if action == "sold_part":
+        pnl = round((x - p["entry"]) * n, 2)
+        p.update(shares=p["shares"] - n, gone=p["gone"] + n, got=round(p["got"] + x * n, 6), taken=round(p["taken"] + pnl, 2), parts=p["parts"] + 1)
+        extra = dict(sold=n, exit=x, pnl=pnl)
+        said = f"Sold {n} of {p['shares'] + n} {p['ticker']} @ {x:.2f} ({p['lane']}): P&L {'-' if pnl < 0 else '+'}${abs(pnl):,.2f}, {p['shares']} left."
+    else:
+        p.update(entry=round((p["entry"] * p["shares"] + x * n) / (p["shares"] + n), 6), shares=p["shares"] + n,
+                 bought=p["bought"] + n, paid=round(p["paid"] + x * n, 6))
+        extra = dict(added=n, price=x)
+        said = f"Bought {n} more {p['ticker']} @ {x:.2f} ({p['lane']}): {p['shares']} held, average {p['entry']:.2f}."
+    if ref is None:
+        data["trades_logged"] = max(data.get("trades_logged", 0), len(rows))
+    else:
+        _log_trade(path, data, action, p, **extra, **({"ref": ref} if ref else {}))
+    save(data, path)
+    _ledger(path, said)
+    return data
+
+
+@_one_at_a_time
+def more(ticker, price, shares, path=PATH, sure=False, ref=None):
+    """Record more shares of something you hold. The entry becomes the average, and the first stop stays the one for R."""
+    x, n, data = _num(price, "price", above=0), _whole(shares), load(path)
+    p, rows = _find(ticker, data)[0], _seen(path)
+    _likely(p, x, sure, f"--add-more {p['ticker']} {x!r} {n}")
+    stuck = _unfinished(rows, p)
+    again = stuck and stuck["action"] == "bought_more" and (stuck["added"], stuck["price"]) == (n, x)
+    if stuck and not again:
+        raise ValueError("nothing saved: " + _again(stuck))
+    if not again and _done(rows, ref):
+        return data
+    return _part(path, data, p, "bought_more", n, x, None if again else ref or "", rows)
 
 
 @_one_at_a_time
@@ -354,6 +517,8 @@ def remove(ticker, reason, path=PATH):
         raise ValueError("say why, for example: typed the wrong ticker")
     data = load(path)
     gone = _find(ticker, data)
+    if any(p.get("parts") for p in gone):
+        raise ValueError(f"part of {ticker.upper()} is already recorded as sold, so it can't be taken out as a wrong entry")
     _finish(path, data, gone, lambda p: dict(p, removed_because=reason))
     for p in gone:
         _ledger(path, f"Removed {p['ticker']} ({p['lane']}) from tracking, not a sale: {reason}.")
@@ -416,18 +581,39 @@ def results(trades):
     return out
 
 
+def _taken_on(lane, day, path):
+    """The day's P&L, piece by piece, in order."""
+    return [t["pnl"] if t["action"] == "sold_part" else t.get("pnl_last", t["pnl"]) for t in _seen(path)
+            if (t["action"] == "sold_part" or (t["action"] == "closed" and "exit" in t)) and t["lane"] == lane and t["date"] == day.isoformat()]
+
+
 def realized_today(lane, day, path=PATH):
-    return round(sum(t["pnl"] for t in journal(path) if t["lane"] == lane and t["date"] == day.isoformat()), 2)
+    return round(sum(_taken_on(lane, day, path)), 2)
 
 
 def realized_low(lane, day, path=PATH):
     """The lowest the day's realized P&L has been, 0 or less. A limit that was reached stays reached after a winner."""
     total = low = 0.0
-    for t in journal(path):
-        if t["lane"] == lane and t["date"] == day.isoformat():
-            total = round(total + t["pnl"], 2)
-            low = min(low, total)
+    for pnl in _taken_on(lane, day, path):
+        total = round(total + pnl, 2)
+        low = min(low, total)
     return low
+
+
+def export(path=PATH):
+    """Write logs/trades.csv, one line per trade, from the journal. It can be thrown away and made again."""
+    import csv
+    keep = ("id", "ticker", "lane", "signal", "opened", "date", "shares", "entry", "exit", "pnl", "r")
+    rows, f = _rows(path)[0], _journal(path).with_name("trades.csv")
+    done = [r for r in rows if r["action"] == "closed" and "exit" in r]
+    tmp = f.with_suffix(".tmp")
+    with open(tmp, "w", newline="") as fh:
+        out = csv.writer(fh)
+        out.writerow([k if k != "date" else "closed" for k in keep])
+        out.writerows([r.get(k, "") for k in keep] for r in done)
+        out.writerows([p.get(k, "") if k != "date" else "" for k in keep] for p in load(path)["position"])
+    os.replace(tmp, f)
+    return f
 
 
 def swing_risk(data):

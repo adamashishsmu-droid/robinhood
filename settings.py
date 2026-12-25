@@ -6,8 +6,10 @@ import datetime as dt
 import math
 import tomllib
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
+CT = ZoneInfo("America/Chicago")
 # Sections that decide what gets recommended. Only config.toml may set them.
 RULES = ("schedule", "calendar", "market", "tickers", "scalp", "swing", "pullback", "catalyst", "earnings", "news")
 PLACEHOLDER = "CHANGE-ME"
@@ -25,6 +27,44 @@ def load(folder=HERE):
         else:
             cfg.setdefault(section, {}).update(values)
     return dict(cfg, conflicts=conflicts) if conflicts else cfg
+
+
+def hm(s):
+    h, m = map(int, s.split(":"))
+    return dt.time(h, m)
+
+
+def session(day: dt.date, cfg):
+    """(open, close) datetimes for the day, or None if the market is closed."""
+    sc = cfg["schedule"]
+    if day.weekday() >= 5 or day.isoformat() in sc["closed_days"]:
+        return None
+    close = sc.get("early_close", {}).get(day.isoformat(), sc["close"])
+    mk = lambda t: dt.datetime.combine(day, hm(t), tzinfo=CT)
+    return mk(sc["open"]), mk(close)
+
+
+def windows(now, cfg):
+    s = session(now.date(), cfg)
+    if not s:
+        return None
+    o, c = s
+    sc = cfg["schedule"]
+    return dict(
+        open=o, close=c,
+        first_entry=o + dt.timedelta(minutes=sc["no_entries_first_minutes"]),
+        last_entry=c - dt.timedelta(minutes=sc["last_entry_minutes_before_close"]),
+        flat=c - dt.timedelta(minutes=sc["flat_minutes_before_close"]),
+    )
+
+
+def in_event_quiet(now, cfg):
+    cal = cfg.get("calendar", {})
+    for e in cal.get("events", []):
+        t = dt.datetime.strptime(e, "%Y-%m-%d %H:%M").replace(tzinfo=CT)
+        if t - dt.timedelta(minutes=cal.get("quiet_minutes_before", 15)) <= now < t:
+            return e
+    return None
 
 
 def last_session(day, sched):

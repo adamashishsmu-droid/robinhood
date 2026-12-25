@@ -330,7 +330,7 @@ def test_a_sale_is_recorded_while_a_check_is_running(book):
     t = threading.Thread(target=c.handle, args=("check SOXL",))
     t.start()
     time.sleep(0.05)
-    c.handle("bought MSFT 50 5")
+    c.handle("bought MSFT 50 5 pullback")
     c.handle("sold AAPL 110")                                                        # seconds later, still checking
     release.set()
     t.join()
@@ -391,7 +391,7 @@ def test_other_websites_cannot_use_the_dashboard(tmp_path, monkeypatch):
     app = dashboard.App(cfg, positions_path=p, today_fn=lambda: day)
 
     def post(host="localhost:8765", client="127.0.0.1", path="/api/skip", query={}, cookies={}, **h):
-        return app.handle("POST", path, query, {"ticker": "UPS"}, cookies, client, dict(h, host=host))[0]
+        return app.handle("POST", path, query, {"ticker": "UPS", "csrf": app.csrf}, cookies, client, dict(h, host=host))[0]
     assert post(origin="https://evil.com") == post(origin="null") == 403
     assert post(**{"sec-fetch-site": "cross-site"}) == 403
     assert post(host="evil.com:8765", origin="http://evil.com:8765") == 403           # its name pointed at this Mac
@@ -467,7 +467,10 @@ def test_scorecard_says_no_data_instead_of_no_fill():
     got = lambda bars: scorecard.evaluate(v, CFG, fetch=lambda *a: bars)["outcome"]
     assert got(b) == "time"
     assert got(b[b.index.time < dt.time(10, 30)]) == got(b.iloc[:0]) == "no data"
-    assert got(b.drop(pd.Timestamp("2026-12-22 10:05", tz=CT))) == "no fill"          # nothing traded in the next bar
+    assert got(b.drop(pd.Timestamp("2026-12-22 10:05", tz=CT))) == "no data"          # lost, or nothing traded? Unknown
+    hole = b.drop(pd.Timestamp("2026-12-22 10:05", tz=CT))
+    quiet = {"TQQQ": {pd.Timestamp("2026-12-22 10:05", tz=CT)}}
+    assert scorecard.evaluate(v, CFG, lambda *a: hole, quiet)["outcome"] == "no fill"      # confirmed: nothing traded
     r = scorecard.evaluate(v, CFG, fetch=lambda *a: b.iloc[:0])
     assert scorecard.summary({"a": r})["GO"]["n"] == 0 and "couldn't be checked" in scorecard.text(scorecard.summary({"a": r}))
 
@@ -543,7 +546,7 @@ def test_evening_waits_to_report_what_did_not_arrive(tmp_path, monkeypatch):
             alerts.HISTORY.open("a").write(json.dumps(dict(time=clock.t.isoformat(), title=title, body=body, sent=False)) + "\n")
         return False
     monkeypatch.setattr(alerts, "push", push)
-    s.evening_job = lambda now: s._push_once(now, "UPS: closed below the 50 SMA", "exit")
+    s.evening_job = lambda now: [s._push("UPS: closed below the 50 SMA", "exit")] and None      # nothing sends this one again
     assert s.run_forever(until_evening=True, now_fn=clock.now, sleep=clock.sleep) == "done"
     assert got == [f"{alerts.MISSED}: 1"] and clock.t < NOW.replace(hour=15, minute=30)
 

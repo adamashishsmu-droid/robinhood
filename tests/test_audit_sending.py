@@ -166,7 +166,7 @@ def test_the_fill_is_linked_to_the_plan_the_phone_showed(desk, monkeypatch):
     asked = []
     real = signals.recent_go
     monkeypatch.setattr(signals, "recent_go", lambda *a, **k: asked.append(1) or (real(*a, **k) if len(asked) == 1 else None))
-    c.do_bought("AAPL", 100.0)                                                           # one lookup, then the same plan by ID
+    c.do_bought("AAPL", 100.0, 60)                                                           # one lookup, then the same plan by ID
     p = pos.load()["position"][0]
     assert p["signal"] == v["signal_id"] and waiting() == 0
     plans = json.loads((agents.LOGS / "plans.json").read_text())["plans"]

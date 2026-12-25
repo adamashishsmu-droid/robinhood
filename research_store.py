@@ -3,11 +3,11 @@
 Yahoo only keeps about 60 days of 5-minute bars, so finished days are saved here for good.
 
   archive/bars_5m/2026-12-23.csv.gz     every scalp ticker plus SPY and QQQ, one file per day
+  archive/no_trades.json                5-minute slots Robinhood confirmed had no trades
   archive/runs/<time>_<kind>.json       result + commit + settings + data fingerprint, never overwritten
 
   python3 research_store.py             save every finished day Yahoo still has (safe to repeat)
 """
-import collections
 import contextlib
 import datetime as dt
 import gzip
@@ -19,6 +19,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
@@ -103,21 +104,110 @@ def load_bars(root=None):
     return {t: g.set_index("time")[COLS].sort_index() for t, g in d.groupby("ticker")}, files
 
 
-def missing(bars, cfg, since, until, skip=()):
-    """Trading days that aren't fully saved, as text. TECS trades in as few as 79% of 5-minute slots on a
-    normal day, so under 75% means the download was short."""
+SLOT = dt.timedelta(minutes=5)
+
+
+def slots(day, cfg):
+    """The start of every 5-minute bar of that trading day, or none when the market is closed."""
     import scanner
-    out, day = [], since
-    counts = {t: collections.Counter(b.index.date) for t, b in bars.items()}
+    s = scanner.session(day, cfg)
+    return pd.date_range(s[0], s[1], freq=SLOT, inclusive="left") if s else pd.DatetimeIndex([])
+
+
+def quiet_slots(root=None):
+    """{ticker: {slot}} where Robinhood confirmed that nothing traded. Raises ValueError if the list is damaged."""
+    try:
+        raw = json.loads((Path(root or ARCHIVE) / "no_trades.json").read_text())
+        return {t: {pd.Timestamp(x).tz_convert("America/Chicago") for x in rows} for t, rows in raw.items()}
+    except FileNotFoundError:
+        return {}
+    except (AttributeError, TypeError) as e:
+        raise ValueError(f"no_trades.json has an unknown shape ({type(e).__name__})")
+
+
+def _impossible(b):
+    """True for each bar that can't be right: a repeated or odd time, no real number, or prices outside its own range."""
+    p, slack = b[["open", "high", "low", "close"]], 1e-4 * b["close"].abs()
+    odd = b.index.duplicated(keep=False) | (b.index.minute % 5 != 0) | (b.index.second != 0)
+    return odd | ~np.isfinite(b[COLS]).all(axis=1) | (p <= 0).any(axis=1) | (b["volume"] < 0) \
+        | (b["low"] > p.min(axis=1) + slack) | (b["high"] < p.max(axis=1) - slack)
+
+
+def gaps(bars, cfg, since, until, skip=(), known=None):
+    """{day: {ticker: [slots with no usable bar]}}. A slot confirmed as quiet isn't a gap, and a repeated or impossible
+    bar counts as one."""
+    known, good, day, out = known or {}, {}, since, {}
+    for t in tickers(cfg):
+        b = bars.get(t)
+        good[t] = set() if b is None or b.empty else set(b.index[~_impossible(b).to_numpy()])
     while day <= until:
-        s = scanner.session(day, cfg)
-        if s and day not in skip:
-            slots = (s[1] - s[0]) / dt.timedelta(minutes=5)
-            short = [t for t in tickers(cfg) if counts.get(t, {}).get(day, 0) < 0.75 * slots]
-            if short:
-                out.append(f"{day}: " + ("everything" if len(short) == len(tickers(cfg)) else " ".join(short)))
+        want = slots(day, cfg) if day not in skip else ()
+        for t in tickers(cfg) if len(want) else ():
+            gone = [x for x in want if x not in good[t] and x not in known.get(t, ())]
+            if gone:
+                out.setdefault(day, {})[t] = gone
         day += dt.timedelta(days=1)
     return out
+
+
+def missing(bars, cfg, since, until, skip=(), known=None):
+    """Trading days with an unexplained gap, as text. Every 5-minute bar must be there, or confirmed as one in which
+    nothing traded: a missing last hour used to pass, and a trade was then sold at the wrong time."""
+    return [f"{day}: " + ("everything" if len(by) == len(tickers(cfg)) and all(len(x) == len(slots(day, cfg)) for x in by.values())
+                          else " ".join(by)) for day, by in gaps(bars, cfg, since, until, skip, known).items()]
+
+
+def explain_gaps(bars, cfg, since, until, fetch=None, root=None, most=8):
+    """Ask Robinhood about slots Yahoo left out, and save the ones it confirms had no trades (it marks those bars as
+    fillers). A slot it does have a price for was lost by Yahoo, and stays a gap: the two sources are never mixed.
+    Returns quiet_slots()."""
+    import data_checks
+    import live_grades as lg
+    root = Path(root or ARCHIVE)
+    known = quiet_slots(root)
+    try:
+        tries = json.loads((root / "gaps_asked.json").read_text())
+    except (OSError, ValueError):
+        tries = {}
+    name = lambda t, x: f"{t} {x[0].isoformat()} {len(x)}"
+    waiting = [(t, x) for by in gaps(bars, cfg, since, until, (), known).values() for t, x in by.items()]
+    # the least asked first, then the newest, so a day Yahoo lost for good can't keep the others waiting
+    asked = sorted(waiting[::-1], key=lambda g: tries.get(name(*g), 0))[:most]
+    if not asked:
+        return known
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root / f"gaps_asked.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps({name(*g): tries.get(name(*g), 0) + (g in asked) for g in waiting}, indent=1))
+    os.replace(tmp, root / "gaps_asked.json")
+    utc = lambda t: t.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+    calls = [(lg.HISTORICALS, dict(symbols=[t], interval="5minute", start_time=utc(x[0]), end_time=utc(x[-1] + SLOT))) for t, x in asked]
+    raw = data_checks._raw_bars((fetch or lg.fetch)(calls, cfg))
+    for t, x in asked:
+        said = {pd.Timestamp(b["begins_at"]): b for b in raw.get((t, "5minute"), [])}
+        quiet = {s for s in x if s in said and (said[s].get("interpolated") or float(said[s]["volume"]) == 0)}
+        if quiet:
+            known[t] = known.get(t, set()) | quiet
+    tmp = root / f"no_trades.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps({t: sorted(x.isoformat() for x in v) for t, v in sorted(known.items())}, indent=1))
+    os.replace(tmp, root / "no_trades.json")
+    return known
+
+
+def sessions_before(day, n, cfg):
+    """The day n trading days before `day`: the indicators on `day` reach back that far."""
+    while n:
+        day -= dt.timedelta(days=1)
+        n -= bool(len(slots(day, cfg)))
+    return day
+
+
+def leave_out(bars, days):
+    """The bars without these days, so they feed no later indicator either."""
+    return {t: b[~pd.Index(b.index.date).isin(list(days))] for t, b in bars.items()}
+
+
+def up_to(bars, day):
+    return {t: b[b.index.date <= day] for t, b in bars.items()}
 
 
 def fingerprint(files):
@@ -137,7 +227,9 @@ def frames_fingerprint(frames):
 
 
 def git_state():
-    """(commit, True if tracked files had uncommitted changes); (None, None) without git."""
+    """(commit, True if tracked files had uncommitted changes); (None, None) without git. A release says it in COMMIT."""
+    with contextlib.suppress(OSError):
+        return (HERE / "COMMIT").read_text().strip(), False
     run = lambda *a: subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True, check=True).stdout.strip()
     try:
         return run("rev-parse", "HEAD"), bool(run("status", "--porcelain"))

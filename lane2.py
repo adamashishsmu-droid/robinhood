@@ -17,6 +17,7 @@ import swing
 
 log = logging.getLogger("scanner")
 FILINGS = "get_sec_filing_index"
+STOCK_DAYS = 50             # the 50-day average needs all of them. QQQ is only compared over 20 days
 CHECKS = {"SMA": "MUST", "ADX": "MUST", "Offering": "MUST", "Market": "GRADE", "RSI": "GRADE",
           "Support": "GRADE", "OBV": "GRADE", "Strength": "GRADE"}
 # A prospectus on one of these forms usually means shares are being sold. Banks file 424B2 for notes nearly every
@@ -53,7 +54,12 @@ def fetch(calls, cfg):
 
 
 def company_number(texts, ticker):
-    """The company's SEC number (CIK), from Robinhood's list of its filings."""
+    """The company's SEC number (CIK): from the SEC's own list if that can be read, else from Robinhood's list of its
+    filings, whose first one can belong to somebody else. filings() checks either against the ticker."""
+    import data
+    number = data.cik(ticker)
+    if number:
+        return number
     for text in texts:
         try:
             d = json.loads(text)["data"]
@@ -65,17 +71,27 @@ def company_number(texts, ticker):
 
 
 def filings(ticker, company, since):
-    """[(form, date filed)] from the SEC itself. Robinhood's list left out IBM's Dec 21, 2026 shelf filing."""
+    """[data.Filing] from the SEC itself, with plain form names ("424B5/A" is 424B5). Robinhood's list left out IBM's Dec 21, 2026 shelf filing."""
     import data
     try:
         rows = data.sec_filings(ticker, company, since)
     except Exception as e:
         raise lg.DataProblem(f"the SEC filing list for {ticker} can't be read ({type(e).__name__})")
-    return [(form.upper().split("/")[0].strip(), day) for form, day in rows]
+    return [data.Filing(form.upper().split("/")[0].strip(), day, **vars(f)) if isinstance(f, data.Filing) else (form, day)
+            for f in rows for form, day in [f]]
+
+
+def sale_notes(filed):
+    """What the newest share-sale prospectuses seem to sell, with links, for you to read. They're a NO either way."""
+    import data
+    say = {"shares": "looks like shares", "bonds": "looks like bonds", "both": "looks like shares and bonds",
+           "unknown": "doesn't say clearly what it sells", None: "couldn't be read"}
+    return [f"{f[0]} filed {f[1]} {say[data.filing_kind(f)]}: {f.link}" for f in filed if f[0] in SALE and getattr(f, "document", "")][:2]
 
 
 def sale_window(cfg, today):
-    """The first day of the share-sale check: offering_days trading days back, so a long weekend doesn't use it up."""
+    """The first day of the share-sale check: today plus the offering_days trading days before it, so a long weekend
+    doesn't use it up."""
     import scanner
     day, left = today, cfg["catalyst"]["offering_days"]
     while left:
@@ -84,15 +100,15 @@ def sale_window(cfg, today):
     return day
 
 
-def check_days(name, d, cfg, today):
-    """The last 21 daily bars must be the last 21 trading days, today included."""
+def check_days(name, d, cfg, today, n=21):
+    """The last n daily bars must be the last n trading days, today included."""
     import scanner
     want, day = [], today
-    while len(want) < 21:
+    while len(want) < n:
         if scanner.session(day, cfg):
             want.append(day)
         day -= dt.timedelta(days=1)
-    gone = sorted(set(want) - {t.date() for t in d.index[-21:]})
+    gone = sorted(set(want) - {t.date() for t in d.index[-n:]})
     if gone:
         raise lg.DataProblem(f"no {name} daily bar for {gone[-1]}")
 
@@ -134,11 +150,13 @@ def by_form(filed, forms, since):
 
 
 def grade_bars(d, q, market, filed, cfg, today):
-    """(price, musts, grades, entry, stop, target, notes). d and q are the stock's and QQQ's daily bars, today last."""
+    """(price, musts, grades, entry, stop, target, notes). d and q are the stock's and QQQ's daily bars, today last.
+    Today's bar is still forming: the averages, ADX, RSI, ATR and strength use it at the live price. Higher closes in a
+    row, OBV and the swing lows use finished days only. A swing low needs a day on each side."""
     c = cfg["catalyst"]
     if len(d) < 70 or len(q) < 21:
         raise lg.DataProblem("not enough daily history")
-    check_days("stock", d, cfg, today)
+    check_days("stock", d, cfg, today, STOCK_DAYS)
     check_days("QQQ", q, cfg, today)
     s, close = swing.daily_stats(d), d["close"]
     price = s["price"]
@@ -196,7 +214,9 @@ def grade_replies(texts, cfg, ticker, now, vix_change, filed):
     score = 10 - sum(not ok for _, ok, _ in grades)
     return lg._result(price, musts, grades, score, entry, stop, target,
                       f"{score}/10 before the news, market {market}" + (f", failed MUST: {', '.join(fails)}" if fails else ""),
-                      market=market, risk_scale=0.5 if spike else 1.0, notes=notes, quote={k: book[k] for k in ("bid", "ask", "time")},
+                      market=market, risk_scale=0.5 if spike else 1.0, notes=sale_notes(filed) + notes,
+                      filings=[dict(form=f[0], filed=str(f[1]), accession=f.accession, accepted=f.accepted, items=f.items, link=f.link)
+                               for f in filed if getattr(f, "document", "") and f[0] in SALE + MAYBE + ("8-K",)][:10], quote={k: book[k] for k in ("bid", "ask", "time")},
                       data=data_checks.source(texts, ticker, now))
 
 

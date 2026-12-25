@@ -26,7 +26,7 @@ main() {
     "$PY" -m pip install -q -r "$NEW/requirements.txt"
   fi
   echo "Testing the new version..."
-  (cd "$NEW" && "$PY" -m pytest -q -p no:cacheprovider) || { echo "Not updated: the new version fails its tests."; exit 1; }
+  (cd "$NEW" && "$PY" verify.py) || { echo "Not updated: the new version fails its checks."; exit 1; }
   if [ -d .git ]; then
     git merge --ff-only FETCH_HEAD        # stops if it would overwrite your own changes
   else
@@ -36,6 +36,11 @@ main() {
     python3 -m pip install -q -r requirements.txt || {
       echo "The code is updated, but its packages aren't. Run this before the next 8:25 start:"
       echo "  python3 -m pip install -r $DIR/requirements.txt"; exit 1; }
+  fi
+  if [ -L "$HOME/scalp-releases/current" ]; then    # the programs run from a release: make a new one from this version
+    bash release.sh
+    echo "Updated."
+    return
   fi
   U="gui/$(id -u)"
   if launchctl print "$U/com.tradingdesk.dashboard" >/dev/null 2>&1; then

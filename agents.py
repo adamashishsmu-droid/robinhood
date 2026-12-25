@@ -770,7 +770,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     final["reason"] = str(final.get("reason") or "")
     rules_met = bool(verifier.get("musts_pass")) and score >= min_score and not problems and bool(ticket)
     # Code can turn a GO into a NO, never the other way round
-    broken = str(final.get("rule_broken") or "").strip()
+    broken, model_says = str(final.get("rule_broken") or "").strip(), verdict      # both are kept, to measure what the model adds
     if verdict == "GO" and (not rules_met or broken.lower() not in ("", "null", "none")):
         verdict = "NO"
         why = problems[0] if problems else "a hard rule failed" if not rules_met else f"it names a broken rule: {broken}"
@@ -778,7 +778,7 @@ def review(cfg, ticker, lane, scanner_note, now, runner=run_claude, book=None, s
     # nothing wrong with the setup itself, the data or news just couldn't be had: worth one more try
     unlucky = verdict == "NO" and bool(verifier.get("data_problem") or (
         verifier.get("musts_pass") and score >= min_score and problems and all(p in (NO_NEWS, BAD_NEWS) or p.startswith((UNSURE, "the quote")) for p in problems)))
-    out = dict(ticker=ticker, lane=lane, verdict=verdict, score=score, unlucky=unlucky, reason=final.get("reason", ""),
+    out = dict(ticker=ticker, lane=lane, verdict=verdict, model_says=model_says, python_says="GO" if rules_met else "NO", score=score, unlucky=unlucky, reason=final.get("reason", ""),
                ticket=ticket, problems=problems, rule_broken=final.get("rule_broken"), verifier=verifier, news=news, time=now.isoformat(),
                scanner_score=scanner_score, signal_id=signal_id, source=source,
                rule_version=signals.rule_version(cfg, lane), review_version=signals.review_version(cfg), commit=signals.commit(), review_id=signals.new_id(ticker, lane, now),

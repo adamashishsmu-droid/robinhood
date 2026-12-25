@@ -8,8 +8,13 @@ import datetime as dt
 import json
 import logging
 import math
+import os
+import re
+import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -39,6 +44,7 @@ _raise_file_limit()
 # A few workers that live as long as the program. yfinance opens a cache file per thread, so
 # starting new threads for each download leaked open files (Dec 22); reused workers don't.
 _POOL = ThreadPoolExecutor(6, thread_name_prefix="yahoo")
+_PRICE_POOL = ThreadPoolExecutor(3, thread_name_prefix="prices")      # what you hold never waits behind a long list
 
 
 def _history(args):
@@ -51,11 +57,16 @@ def _history(args):
         return None
 
 
-def get_bars(tickers, interval="5m", period="5d"):
-    """Return {ticker: DataFrame[open, high, low, close, volume]} indexed in Central time."""
+def get_bars(tickers, interval="5m", period="5d", timeout=120, pool=None):
+    """Return {ticker: DataFrame[open, high, low, close, volume]} indexed in Central time. What hasn't arrived after
+    `timeout` seconds is left out."""
     args = [(t, interval, period) for t in dict.fromkeys(tickers)]
     out = {}
-    for (t, _, _), sub in zip(args, _POOL.map(_history, args)):
+    jobs = [(pool or _POOL).submit(_history, a) for a in args]
+    wait(jobs, timeout=timeout)
+    for (t, _, _), job in zip(args, jobs):
+        sub = job.result() if job.done() and not job.cancel() else None
+        job.cancel()
         if sub is None or sub.empty:
             log.warning("no data for %s", t)
             continue
@@ -162,10 +173,17 @@ def fill_days(daily, intraday, today):
     return pd.concat([daily, new.astype(float)]).sort_index(), list(new.index.date)
 
 
+class Prices(dict):
+    """{ticker: last price}, with .at = {ticker: when that minute began}."""
+    def __init__(self, prices, at):
+        super().__init__(prices)
+        self.at = at
+
+
 def get_last_prices(tickers):
-    """{ticker: last price} from 1-minute bars (one batch request)."""
-    bars = get_bars(tickers, interval="1m", period="1d")
-    return {t: float(b["close"].iloc[-1]) for t, b in bars.items()}
+    """Prices from 1-minute bars, through their own workers and with a short deadline."""
+    bars = get_bars(tickers, interval="1m", period="1d", timeout=20, pool=_PRICE_POOL)
+    return Prices({t: float(b["close"].iloc[-1]) for t, b in bars.items()}, {t: b.index[-1].to_pydatetime() for t, b in bars.items()})
 
 
 def next_earnings(ticker):
@@ -235,23 +253,101 @@ def headlines(tickers, now, days=3, limit=25, timeout=8):
     return out if out["reached"] else None
 
 
+SEC_MAP = Path(__file__).parent / "logs" / "sec_tickers.json"
+
+
+def _contact():
+    """The contact the SEC asks automated clients for, only if you put one in local.toml ([sec] contact = "...")."""
+    return str(settings.load().get("sec", {}).get("contact") or "").strip()
+
+
+def _sec_get(url, limit=30_000_000):
+    """One file from the SEC. A busy answer is asked again, twice at most."""
+    req = urllib.request.Request(url, headers={"User-Agent": " ".join(["scanner/1.0", _contact()]).strip()})
+    for wait_for in (1, 3, None):
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.read(limit)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or wait_for is None:
+                raise
+            time.sleep(wait_for)
+
+
 def _sec(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "scanner/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read())
+    return json.loads(_sec_get(url))
+
+
+def cik(ticker):
+    """The company's number from the SEC's own list, kept for a week. None without a contact (the SEC refuses the list
+    then) or when the list can't be had."""
+    if not _contact():
+        return None
+    try:
+        try:
+            old = time.time() - SEC_MAP.stat().st_mtime > 7 * 86400
+        except OSError:
+            old = True
+        if old:
+            rows = {r["ticker"]: int(r["cik_str"]) for r in _sec("https://www.sec.gov/files/company_tickers.json").values()}
+            SEC_MAP.parent.mkdir(exist_ok=True)
+            tmp = SEC_MAP.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(rows))
+            os.replace(tmp, SEC_MAP)
+        return json.loads(SEC_MAP.read_text()).get(ticker.replace(".", "-"))
+    except Exception as e:
+        log.warning("the SEC's ticker list can't be read (%s)", type(e).__name__)
+        return None
+
+
+class Filing(tuple):
+    """(form, date filed), with what's needed to find the document again."""
+    def __new__(cls, form, day, **more):
+        self = super().__new__(cls, (form, day))
+        self.__dict__.update(dict(company=0, accession="", document="", accepted="", items=""), **more)
+        return self
+
+    @property
+    def link(self):
+        return f"https://www.sec.gov/Archives/edgar/data/{self.company}/{self.accession.replace('-', '')}/{self.document}"
 
 
 def sec_filings(ticker, company, since):
-    """[(form, date filed)] on or after `since`, newest first, from the SEC. company is its SEC number (CIK).
+    """[Filing] on or after `since`, newest first, from the SEC. company is its SEC number (CIK).
     Raises if the list can't be read or doesn't reach back that far, so "no filings" is never a guess."""
     d = _sec(f"https://data.sec.gov/submissions/CIK{int(company):010d}.json")
     if ticker.replace(".", "-") not in d["tickers"]:               # BRK.B is BRK-B there
         raise ValueError(f"the SEC sent filings for {d['tickers']}, not {ticker}")
     recent = d["filings"]["recent"]
-    rows = [(form, dt.date.fromisoformat(day)) for form, day in zip(recent["form"], recent["filingDate"], strict=True)]
-    if not rows or (d["filings"].get("files") and min(day for _, day in rows) > since):
+    forms, days = recent["form"], [dt.date.fromisoformat(x) for x in recent["filingDate"]]
+    col = lambda name: recent.get(name) or [""] * len(forms)
+    rows = [Filing(form, day, company=int(company), accession=a, document=doc, accepted=t, items=i) for form, day, a, doc, t, i in
+            zip(forms, days, col("accessionNumber"), col("primaryDocument"), col("acceptanceDateTime"), col("items"), strict=True)]
+    if not rows or (d["filings"].get("files") and min(days) > since):
         raise ValueError(f"the SEC list for {ticker} is cut short")
-    return [(form, day) for form, day in rows if day >= since]
+    return [f for f in rows if f[1] >= since]
+
+
+EQUITY = r"\b(shares of (our |the company's )?(class [a-z] )?common (stock|shares)|common stock|ordinary shares|warrants|depositary shares|at.the.market)\b"
+DEBT = r"\b((senior|subordinated|convertible|floating.rate|medium.term)[a-z ,]{0,30} notes|notes due 20\d\d|debentures|\d % notes)\b"
+
+
+def offering_kind(text):
+    """What a prospectus seems to sell: "shares", "bonds", "both" or "unknown". Only explains: any share-sale form is a NO."""
+    plain = " ".join(re.sub(r"<[^>]+>|&[a-z#0-9]+;", " ", text or "").split())[:6000]       # the cover says it
+    equity, debt = re.search(EQUITY, plain, re.I), re.search(DEBT, plain, re.I)
+    return "both" if equity and debt else "shares" if equity else "bonds" if debt else "unknown"
+
+
+def filing_kind(filing):
+    """offering_kind() of a filing's document, or None if it can't be read."""
+    if not filing.document:
+        return None
+    try:
+        return offering_kind(_sec_get(filing.link, 400_000).decode("utf-8", "replace"))
+    except Exception as e:
+        log.info("filing not read (%s)", type(e).__name__)
+        return None
 
 
 SECTOR_ETF = {

@@ -25,6 +25,7 @@ phone. It never places orders: you execute on Fidelity.
   python3 scanner.py --until-evening   run today, stop after the 3:10 evening check
 """
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -65,38 +66,13 @@ def money_str(x):
     return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
 
 
-def hm(s):
-    h, m = map(int, s.split(":"))
-    return dt.time(h, m)
+# The trading calendar is in settings.py. live_grades.py is frozen and asks for it here, so the names stay.
+hm, session, windows, in_event_quiet = settings.hm, settings.session, settings.windows, settings.in_event_quiet
 
 
 def clock(t):
     """12-hour clock without a leading zero, e.g. 2:25 (works on Windows too)."""
     return t.strftime("%I:%M").lstrip("0")
-
-
-def session(day: dt.date, cfg):
-    """(open, close) datetimes for the day, or None if the market is closed."""
-    sc = cfg["schedule"]
-    if day.weekday() >= 5 or day.isoformat() in sc["closed_days"]:
-        return None
-    close = sc.get("early_close", {}).get(day.isoformat(), sc["close"])
-    mk = lambda t: dt.datetime.combine(day, hm(t), tzinfo=CT)
-    return mk(sc["open"]), mk(close)
-
-
-def windows(now, cfg):
-    s = session(now.date(), cfg)
-    if not s:
-        return None
-    o, c = s
-    sc = cfg["schedule"]
-    return dict(
-        open=o, close=c,
-        first_entry=o + dt.timedelta(minutes=sc["no_entries_first_minutes"]),
-        last_entry=c - dt.timedelta(minutes=sc["last_entry_minutes_before_close"]),
-        flat=c - dt.timedelta(minutes=sc["flat_minutes_before_close"]),
-    )
 
 
 def review_window(now, cfg):
@@ -106,13 +82,44 @@ def review_window(now, cfg):
     return (w["first_entry"], w["last_entry"] - dt.timedelta(minutes=cfg["schedule"]["scan_every_minutes"])) if w else None
 
 
-def in_event_quiet(now, cfg):
-    cal = cfg.get("calendar", {})
-    for e in cal.get("events", []):
-        t = dt.datetime.strptime(e, "%Y-%m-%d %H:%M").replace(tzinfo=CT)
-        if t - dt.timedelta(minutes=cal.get("quiet_minutes_before", 15)) <= now < t:
-            return e
-    return None
+FRESH = {"scan": 15, "monitor": 15, "phone": 10}       # minutes each may go without a success
+SAY = {"scan": "no valid scan", "monitor": "no price for every position", "phone": "no connection for phone commands"}
+
+
+def health_problems(marks, now, cfg, since=None):
+    """What the scanner should have managed by now but hasn't, from logs/health.json ({part: time it last worked}).
+    since: when this scanner started, so it gets a few minutes after a restart."""
+    w = windows(now, cfg)
+    if not w or not w["open"] <= now < w["close"]:
+        return []
+    # scans pause before a release, so their clock starts again at the release
+    out_at = [dt.datetime.strptime(e, "%Y-%m-%d %H:%M").replace(tzinfo=CT) for e in cfg.get("calendar", {}).get("events", [])]
+    due = {"scan": max([w["first_entry"]] + [t for t in out_at if t <= now]), "monitor": w["open"]}
+    if cfg.get("commands", {}).get("topic"):
+        due["phone"] = w["open"]
+    out = []
+    for part, start in due.items():
+        if part == "scan" and (now >= w["last_entry"] or in_event_quiet(now, cfg)):
+            continue
+        try:
+            last = dt.datetime.fromisoformat(marks[part])
+        except (KeyError, TypeError, ValueError):
+            last = None
+        if now - max(start, last or start, since or start) > dt.timedelta(minutes=FRESH[part]):
+            out.append(f"{SAY[part]} since {clock(last) if last and last.date() == now.date() else 'the start of the day'}")
+    return out
+
+
+def read_health(path=None):
+    try:
+        d = json.loads(Path(path or HERE / "logs" / "health.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class JobProblem(RuntimeError):
+    """A job failed for a reason you can act on. Its text is written here, so it may go to the phone."""
 
 
 def one_minute_vwaps(tickers):
@@ -196,8 +203,11 @@ class Scanner:
         self.reminded = set()       # dates the flatten reminder went out
         self.data_warned = set()    # dates the no-data warning went out
         self.done = DoneToday(done_path or HERE / "logs" / "done_today.txt")   # (date, job) pairs already run today
+        self.health_path = Path(done_path).with_name("health.json") if done_path else HERE / "logs" / "health.json"
+        self._health_lock = threading.Lock()
+        self.blind = {}             # held ticker -> loops in a row without a fresh price
+        self.why = {}               # job -> why it last failed, when that's worth telling you
         self.running = set()        # (date, job) pairs running right now
-        self.monitor_sent = {}      # date -> set of monitor alert keys
         self.agent_last = {}        # (ticker, lane) -> (time, scanner score, verdict or "pending")
         self.retried = set()        # (ticker, lane) given a second review after its data or news couldn't be had
         self._agent_lock = threading.Lock()
@@ -207,6 +217,32 @@ class Scanner:
         self.move_cache = {}        # date -> ({ticker: (prev_close, atr)}, {ticker: peak ATR move})
         self.log_path = HERE / "logs" / "scan_log.csv"
         self.log_path.parent.mkdir(exist_ok=True)
+
+    def _mark(self, part, now=None):
+        """Remember that this part worked just now."""
+        with self._health_lock:
+            marks = dict(read_health(self.health_path), **{part: (now or self.clock()).isoformat()})
+            tmp = self.health_path.with_suffix(".tmp")
+            try:
+                tmp.write_text(json.dumps(marks))
+                os.replace(tmp, self.health_path)
+            except OSError:
+                pass
+
+    def _saved(self, now, name, make):
+        """What make() returned today, kept in a file, so a second try after a failed push doesn't pay for it again."""
+        path = self.health_path.with_name("today.json")
+        try:
+            kept = json.loads(path.read_text())
+        except (OSError, ValueError):
+            kept = {}
+        if kept.get("date") != now.date().isoformat():
+            kept = {"date": now.date().isoformat()}
+        if name not in kept:
+            kept[name] = make()
+            with contextlib.suppress(OSError):
+                path.write_text(json.dumps(kept))
+        return kept[name]
 
     def scan(self, now, push=True):
         cfg = self.cfg
@@ -272,6 +308,10 @@ class Scanner:
             r.market = mkt
             results.append(r)
             self._log_row(now, r)
+            if push and not r.ticket and signals.sample_reject(cfg, r, now, agents.LOGS / "rejects.jsonl"):
+                self._grade_reject(r, now)
+        if push and results:
+            self._mark("scan", now)
         stages.mark("checks+quotes")
         log.info("timing: scan started %s | %s", now.strftime("%H:%M:%S"), stages)
 
@@ -307,6 +347,21 @@ class Scanner:
                         continue
                     alerts.push(cfg, title, body)
         return results
+
+    def _grade_reject(self, r, now):
+        """Now and then, how a setup Yahoo's data ruled out grades on Robinhood's. Off unless [agents] reject_samples allows
+        some a day: each is one small Claude call. It never reaches your phone."""
+        key = lambda n: (now.date(), f"reject sample {n}")
+        n = next((i for i in range(self.cfg.get("agents", {}).get("reject_samples", 0)) if key(i) not in self.done), None)
+        if n is None or not agents.enabled(self.cfg):
+            return
+        self.done.add(key(n))
+
+        def work():
+            v = agents.python_grade(self.cfg, r.ticker, "scalp", now)
+            signals.append(agents.LOGS / "reject_grades.jsonl", dict(time=now.isoformat(), ticker=r.ticker, yahoo=r.score, robinhood=v.get("score"),
+                                                                    musts_pass=v.get("musts_pass"), problem=v.get("data_problem")))
+        self._start(lambda: self._safe(work))
 
     def _load_agent_memory(self):
         """Today's reviews from logs/verdicts.jsonl, so a restart doesn't re-review the same names."""
@@ -446,14 +501,14 @@ class Scanner:
                         "\n".join(f"- {x}" for x in bad[:6]) + "\nAlerts on what you hold keep running.", tags="warning")
 
     def brief_job(self, now, push=True):
-        title, body, ideas = agents.market_brief(self.cfg, now)
+        title, body, ideas = self._saved(now, "brief", lambda: agents.market_brief(self.cfg, now))
         log.info("BRIEF %s\n%s", title, body)
         try:
             (HERE / "logs" / "brief_today.json").write_text(json.dumps({"date": now.date().isoformat(), "ideas": ideas}))
         except OSError:
             pass
         if push:
-            alerts.push(self.cfg, title, body, priority="default", tags="newspaper")
+            return self._push_once(now, title, body, priority="default", tags="newspaper")
 
     def ideas_job(self, now, push=True):
         """8:40: the agents review the brief's ideas plus the scanner's lane 2 candidates. Each GO is sent at once with its
@@ -505,15 +560,17 @@ class Scanner:
         return verdicts
 
     def review_job(self, now, push=True):
-        _, recap = self.recap_job(now, push=False)
-        try:
-            recap += "\n\nAGENT SCORECARD\n" + scorecard.text(scorecard.summary(scorecard.update(self.cfg)))
-        except Exception:
-            log.exception("scorecard failed")
-        title, body = agents.performance_review(self.cfg, recap, now)
+        def make():
+            _, recap = self.recap_job(now, push=False)
+            try:
+                recap += "\n\nAGENT SCORECARD\n" + scorecard.report(scorecard.update(self.cfg))
+            except Exception:
+                log.exception("scorecard failed")
+            return agents.performance_review(self.cfg, recap, now)
+        title, body = self._saved(now, "review", make)
         log.info("REVIEW %s\n%s", title, body)
         if push:
-            alerts.push(self.cfg, title, body, priority="low", tags="bar_chart")
+            return self._push_once(now, title, body, priority="low", tags="bar_chart")
 
     def _should_alert(self, r, now):
         prev = self.last_alert.get(r.ticker)
@@ -571,14 +628,24 @@ class Scanner:
     def _give_up(self, key):
         self.done.add(key)
         alerts.push(self.cfg, f"Scanner: the {key[1]} job failed today",
-                    f"It failed {self.TRIES} times, so it won't run again today. Everything else keeps going. "
-                    "The reason is in logs/scanner.log.", priority="default", tags="warning")
+                    f"It failed {self.TRIES} times, so it won't run again today. Everything else keeps going. " +
+                    (f"Reason: {self.why[key[1]]}" if key[1] in self.why else "The reason is in logs/scanner.log."), priority="default", tags="warning")
 
     def _push_once(self, now, title, body, **k):
-        """For jobs that send several pushes: a second try skips the ones that already arrived."""
+        """True once it arrived. A second try of the job skips the pushes that already did."""
         key = (now.date(), "sent " + " ".join(title.split()))
         if key not in self.done and self._push(title, body, **k) is not False:
             self.done.add(key)
+        return key in self.done
+
+    def tell_health(self, wrong, now):
+        """One push a day for each part that stopped working, so a second failure isn't hidden by the first."""
+        key = lambda x: (now.date(), "health " + next(k for k, said in SAY.items() if x.startswith(said)))
+        new = [x for x in wrong if key(x) not in self.done]
+        if new and alerts.push(self.cfg, "Scanner: running, but " + new[0], "\n".join(wrong) + "\nWatch your positions on Fidelity until "
+                               "it recovers. Details: python3 scanner.py --status", tags="warning") is not False:
+            for x in new:
+                self.done.add(key(x))
 
     def _report_missed(self, now):
         """After pushes failed, one push listing them once ntfy answers again."""
@@ -590,13 +657,15 @@ class Scanner:
                         priority="default", tags="warning", tries=1)
 
     def _safe(self, fn, *a):
-        """Run it and log any error. Returns True if it worked."""
+        """Run it and log any error. Returns True if it worked: a job that returns False didn't (a push that failed).
+        Nothing to do counts as worked."""
         name = getattr(fn, "__name__", fn)
         t0 = time.perf_counter()
         try:
-            fn(*a)
-            return True
-        except Exception:
+            return fn(*a) is not False
+        except Exception as e:
+            if isinstance(e, JobProblem):
+                self.why[str(name).removesuffix("_job")] = str(e)
             log.exception("%s failed", name)
             return False
         finally:
@@ -608,8 +677,11 @@ class Scanner:
             return
         cmd = commands.Commands(self, now_fn, lambda title, body, **k: alerts.push(
             self.cfg, title, body, **dict(dict(priority="default", tags="robot"), **k)))
-        handle = lambda text: threading.Thread(target=cmd.handle, args=(text,), daemon=True).start()
-        threading.Thread(target=commands.listen, args=(self.cfg, handle), daemon=True).start()
+        box = commands.Inbox()
+        box.news.set()                             # anything left from before a restart
+        threading.Thread(target=box.run, args=(cmd,), daemon=True).start()
+        threading.Thread(target=commands.listen, args=(self.cfg, box.receive), daemon=True,
+                         kwargs=dict(since=box.since, alive=lambda: self._mark("phone"))).start()
         log.info("phone commands: listening (status, scan, check, bought, sold, skip, unskip)")
 
     def run_forever(self, until_evening=False, now_fn=None, sleep=time.sleep):
@@ -623,17 +695,19 @@ class Scanner:
         log.info("running commit %s, rules %s, review step %s", signals.commit(), signals.rule_version(cfg, "scalp"),
                  signals.review_version(cfg))
         self.start_commands(now_fn)
+        began = now_fn()
         while True:
             now = now_fn()
             w = windows(now, cfg)
-            alerts.heartbeat(cfg)                  # also on closed days, so a holiday isn't an alarm
+            wrong = health_problems(read_health(self.health_path), now, cfg, began)
+            alerts.heartbeat(cfg, wrong)           # also on closed days, so a holiday isn't an alarm
+            self.tell_health(wrong, now)
             pending = False
             if until_evening and not w:
                 log.info("market closed today (%s): nothing to do, exiting", now.date())
                 return "closed"
             if w:
                 at = lambda hhmm: dt.datetime.combine(now.date(), hm(hhmm), tzinfo=CT)
-                self._report_missed(now)
                 self._safe(self.check_setup, now)
                 if w["open"] <= now < w["close"]:       # what you hold comes first
                     self._safe(self.monitor_job, now)
@@ -641,7 +715,7 @@ class Scanner:
                     morning, day = at(cfg["swing"]["morning_list"]), now.date()
                     if agents.enabled(cfg):             # up to a few minutes, so it doesn't hold up the rest
                         self._job(now, "brief", at(cfg["agents"].get("brief_at", "08:35")), self.brief_job, background=True)
-                    self._job(now, "morning", morning, self.morning_job)
+                    self._job(now, "morning", morning, self.morning_job, background=True)      # what you hold is watched meanwhile
                     ready = (day, "morning") in self.done and (
                         (day, "brief") in self.done or now >= morning + dt.timedelta(minutes=30))
                     if agents.enabled(cfg) and ready:
@@ -649,7 +723,7 @@ class Scanner:
                     passed = [t for t in cfg["pullback"]["scan_times"] if at(t) <= now]
                     if passed:
                         self.done.update((day, "pullback " + t) for t in passed[:-1])
-                        self._job(now, "pullback " + passed[-1], at(passed[-1]), self.pullback_job)
+                        self._job(now, "pullback " + passed[-1], at(passed[-1]), self.pullback_job, background=True)
                 now = now_fn()                          # the jobs above take time
                 if w["first_entry"] <= now < w["last_entry"]:
                     quiet = in_event_quiet(now, cfg)
@@ -657,6 +731,7 @@ class Scanner:
                         log.info("quiet: economic release at %s, no new tickets", quiet)
                     else:
                         self._safe(self.scan, now)
+                now = now_fn()
                 recap_at = w["close"] - dt.timedelta(minutes=cfg["alerts"].get("recap_minutes_before_close", 30))
                 flatten = (now.date(), "flatten")
                 if cfg["alerts"]["flatten_reminder"] and flatten not in self.done and \
@@ -673,6 +748,7 @@ class Scanner:
                 if ev <= now < ev + dt.timedelta(hours=3):
                     for name, fn in last:
                         self._job(now, name, ev, fn)
+                self._report_missed(now)                # after the jobs, which send their own again
                 # stay up for a job still to be retried, or to tell you about pushes that didn't arrive
                 pending = ev <= now < ev + dt.timedelta(hours=3) and (
                     any((now.date(), n) not in self.done for n, _ in last) or bool(alerts.missed(today=now.date())))
@@ -705,8 +781,7 @@ class Scanner:
             if link:
                 t = alerts.action_token(self.cfg, "checked-morning", now.date())
                 acts.append(f"http, Mark all checked, {link}/api/checked-morning?t={t}, method=POST, clear=true")
-            alerts.push(self.cfg, "Morning lists: catalyst + earnings", body, priority="default",
-                        tags="sunrise", actions=acts)
+            return self._push_once(now, "Morning lists: catalyst + earnings", body, priority="default", tags="sunrise", actions=acts)
 
     def pullback_job(self, now, push=True, watchlist_mode=False):
         tickets, watch, lines = daily_jobs.pullback_scan(self.cfg, now.date(), holidays(self.cfg), watchlist_mode)
@@ -730,9 +805,13 @@ class Scanner:
         book = pos.load()
         tickers = sorted(pos.held_tickers(book) | {w["ticker"] for w in book["watch"]})
         if not tickers:
+            self._mark("monitor", now)
             return []
         prices = data.get_last_prices(tickers)
-        sent = self.monitor_sent.setdefault(now.date(), set()) if push else set()
+        if push:
+            self._watch_prices(sorted(pos.held_tickers(book)), prices, now)
+        mine = lambda key: (now.date(), "monitor " + key)
+        sent = {k[1].removeprefix("monitor ") for k in list(self.done) if k[0] == now.date() and k[1].startswith("monitor ")} if push else set()
         fresh = monitor.intraday_alerts(book, prices, self.cfg, sent)
         held = sorted(pos.held_tickers(book))
         refs, peaks = self.move_cache.get(now.date(), ({}, {}))
@@ -744,9 +823,24 @@ class Scanner:
             log.info("MONITOR %s: %s", title, body)
             if push:
                 big = key.startswith("move:")
-                alerts.push(self.cfg, title, body, priority="high" if big else "default",
-                            tags="rocket" if key.endswith((":up:1", ":up:2", ":up:3")) else "eyes")
+                if self._push(title, body, priority="high" if big else "default",
+                              tags="rocket" if key.endswith((":up:1", ":up:2", ":up:3")) else "eyes") is False:
+                    sent.discard(key)                  # it didn't arrive: the next loop tries again
+        if push:
+            for key in sent:
+                if mine(key) not in self.done:
+                    self.done.add(mine(key))           # kept over a restart
         return prices
+
+    def _watch_prices(self, held, prices, now):
+        """Say it once a day when something you hold has had no price newer than 20 minutes for two loops in a row."""
+        at = getattr(prices, "at", {})
+        old = {t for t in held if t not in prices or (t in at and now - at[t] > dt.timedelta(minutes=20))}
+        self.blind = {t: self.blind.get(t, 0) + 1 for t in old}
+        if not old:
+            self._mark("monitor", now)
+        for t in sorted(t for t, n in self.blind.items() if n >= 2):
+            self._push_once(now, f"No fresh price for {t}", f"The newest one is from {clock(at[t])}. " if t in at else "Yahoo sends none. ", tags="warning")
 
     def recap_job(self, now, push=True):
         book = pos.load()
@@ -761,8 +855,8 @@ class Scanner:
                                         pos.trades_on(now.date()), pos.checked(book, now.date()),
                                         pos.skipped(book, now.date()), now, later)
         log.info("RECAP %s\n%s", title, body)
-        if push:
-            alerts.push(self.cfg, title, body, priority="default", tags="clipboard")
+        if push and self._push(title, body, priority="default", tags="clipboard") is False:
+            return False
         return title, body
 
     def earnings_warnings(self, now, lookup=None):
@@ -787,15 +881,17 @@ class Scanner:
     def evening_job(self, now, push=True):
         items = daily_jobs.evening(self.cfg, now.date(), holidays(self.cfg))
         items += self.earnings_warnings(now)
+        ok = True
         for title, body in items:
             log.info("EVENING %s\n%s", title, body)
             if push:
-                self._push_once(now, title, body, priority="default", tags="crescent_moon")
+                ok &= self._push_once(now, title, body, priority="default", tags="crescent_moon")
         _, watch = self.pullback_job(now, push=False, watchlist_mode=True)
         if push and watch:
             note = " (unproven, info only)" if agents.info_only(self.cfg, "pullback") else ""
-            self._push_once(now, "Pullback watchlist for tomorrow" + note, "\n".join(watch),
-                            priority="default", tags="crescent_moon")
+            ok &= self._push_once(now, "Pullback watchlist for tomorrow" + note, "\n".join(watch),
+                                  priority="default", tags="crescent_moon")
+        return ok
 
     def archive_job(self, now):
         """Keep the day's 5-minute bars for backtests (Yahoo drops them after about 60 days)."""
@@ -804,7 +900,23 @@ class Scanner:
                  f", {r['differ']} saved bars differ from Yahoo now (kept as saved)" if r["differ"] else "",
                  f", no data for {', '.join(r['missing'])}" if r["missing"] else "")
         if r["missing"]:             # the trial needs every day; what's there is saved, and a retry adds the rest
-            raise RuntimeError(f"no bars from Yahoo for {', '.join(r['missing'])}")
+            raise JobProblem(f"no bars from Yahoo for {', '.join(r['missing'])}")
+        bars, today = research_store.load_bars()[0], now.date()
+        first = max(dt.date.fromisoformat(trial.terms()["backtest_from"]), today - dt.timedelta(days=50))
+        since = research_store.sessions_before(first, 2, self.cfg)
+        try:
+            known = research_store.explain_gaps(bars, self.cfg, since, today)
+        except Exception as e:                  # asking failed: the gaps just stay unexplained
+            log.warning("couldn't ask Robinhood about missing bars (%s)", type(e).__name__)
+            known = research_store.quiet_slots()
+        bad = research_store.missing(bars, self.cfg, since, today, known=known)
+        old = [x for x in bad if not x.startswith(str(today))]
+        if old and today.weekday() == 4:        # still there on Friday: say so while Yahoo has the day
+            self._push_once(now, "Price archive: bars are missing", "The trial can't be decided until these are filled or left out "
+                            "with a reason:\n" + "\n".join(old[:10]), priority="default", tags="floppy_disk")
+        if len(old) < len(bad):
+            raise JobProblem("bars are missing for " + bad[-1])
+        self._mark("archive", now)
 
     @staticmethod
     def _seconds_to_next(now, step, w, pending=False):
@@ -851,6 +963,10 @@ def status(s, now):
     topic = settings.has_topic(cfg)
     bad = agents.setup_problems(cfg, "scalp")
     print("!! No GO alerts until this is fixed: " + "; ".join(bad) if bad else "OK Settings and scalp rules can be used")
+    marks = read_health()
+    for x in health_problems(marks, now, cfg):
+        print("!! " + x[0].upper() + x[1:])
+    print("-- Last time each part worked: " + (", ".join(f"{k} {v[5:16].replace('T', ' ')}" for k, v in sorted(marks.items())) or "nothing yet"))
     print(ok(topic) + f"Phone alerts: topic {'set' if topic else 'NOT set (local.toml)'}"
           f", mode {cfg['alerts'].get('mode', 'heads_up')}")
     import dashboard
@@ -985,7 +1101,8 @@ def main():
     ap.add_argument("--recap", action="store_true", help="today's progress recap now (add --push to send it)")
     ap.add_argument("--positions", action="store_true", help="show positions with live P&L")
     ap.add_argument("--add", nargs="+", metavar="X", help="TICKER LANE SHARES ENTRY STOP TARGET [OPENED]")
-    ap.add_argument("--close", nargs="+", metavar="X", help="TICKER EXIT_PRICE [sure] after you sold it")
+    ap.add_argument("--add-more", nargs="+", metavar="X", help="TICKER PRICE SHARES [sure]: more of something you hold")
+    ap.add_argument("--close", nargs="+", metavar="X", help="TICKER EXIT_PRICE [SHARES] [sure] after you sold it, or a part of it")
     ap.add_argument("--remove", nargs="+", metavar="X", help="TICKER WHY: take out a wrong entry (not a sale)")
     ap.add_argument("--records", nargs="*", metavar="X", help="check the trade records; 'accept WHY' repairs them")
     ap.add_argument("--move-stop", nargs=2, metavar=("TICKER", "PRICE"), help="after you replaced the OCO")
@@ -1028,7 +1145,7 @@ def main():
         elif args.morning:
             s.morning_job(now, push=args.push)
         elif args.recap:
-            print("\n".join(s.recap_job(now, push=args.push)))
+            print("\n".join(s.recap_job(now, push=args.push) or ["The recap didn't reach your phone."]))
         elif args.evening:
             s.evening_job(now, push=args.push)
         elif args.positions:
@@ -1040,8 +1157,19 @@ def main():
             print(f"Added {args.add[0].upper()}.")
             print_positions(s, now)
         elif args.close:
-            pos.close(args.close[0], args.close[1] if len(args.close) > 1 else None, sure=args.close[2:] == ["sure"])
-            print(f"Closed {args.close[0].upper()} at {args.close[1]}.")
+            if len(args.close) > 4 or (len(args.close) == 4 and args.close[3] != "sure"):
+                ap.error("--close needs TICKER EXIT_PRICE [SHARES] [sure]")
+            sure = args.close[2:][-1:] == ["sure"]
+            t, x, n = (args.close[:-1] if sure else args.close) + [None] * (3 - len(args.close) + sure)
+            book = pos.close(t, x, sure=sure, shares=n)
+            left = next((p["shares"] for p in book["position"] if p["ticker"] == t.upper()), 0)
+            print(f"Sold {n} {t.upper()} at {x}, {left} left." if left else f"Closed {t.upper()} at {x}.")
+        elif args.add_more:
+            sure = args.add_more[3:] == ["sure"]
+            if len(args.add_more) != 3 + sure:
+                ap.error("--add-more needs TICKER PRICE SHARES")
+            pos.more(*args.add_more[:3], sure=sure)
+            print_positions(s, now)
         elif args.remove:
             pos.remove(args.remove[0], " ".join(args.remove[1:]))
             print(f"Removed {args.remove[0].upper()}. It isn't counted as a trade.")

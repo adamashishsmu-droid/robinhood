@@ -29,7 +29,7 @@ SECTIONS = {"scalp": ("scalp", "market", "tickers"), "pullback": ("pullback", "m
 # version judged it. Read when the program starts: files edited later aren't what is running.
 REVIEW = b"".join((HERE / f).read_bytes() for f in (
     "agents.py", "data_checks.py", "data.py", "positions.py", "signals.py", "settings.py", "trial.py", "alerts.py",
-    "scanner.py", "commands.py", "lane2.py", "desk_store.py", "trial.toml"))
+    "scanner.py", "commands.py", "lane2.py", "desk_store.py", "market_data.py", "trial.toml"))
 RUNNING = {name: (HERE / name).read_bytes() for names in CODE.values() for name in names}
 
 
@@ -93,6 +93,26 @@ def _rows(path):
             yield row
 
 
+def append(path, row):
+    """Add one line to a log. Logging trouble never stops a scan."""
+    try:
+        Path(path).parent.mkdir(exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(row, default=float) + "\n")
+    except OSError:
+        log.warning("couldn't write to %s", Path(path).name)
+
+
+def sample_reject(cfg, r, now, path):
+    """Keep about 1 in 50 of the setups the first pass turned down. Its name and time decide which, never how it looked, so
+    the sample says how many good ones Yahoo's data hides."""
+    if int(hashlib.sha256(f"{r.ticker} {now:%Y-%m-%d %H:%M}".encode()).hexdigest(), 16) % 50:
+        return False
+    append(path, dict(time=now.isoformat(), ticker=r.ticker, score=r.score, price=r.price, market=getattr(r, "market", None),
+                      failed=[n for n, ok, _ in r.musts + r.grades if not ok], rule_version=rule_version(cfg, "scalp")))
+    return True
+
+
 def mark_sent(v, path, at=None):
     """Remember that this GO reached ntfy, and when."""
     try:
@@ -129,6 +149,6 @@ def plan_fields(v):
     ask = ((v.get("verifier") or {}).get("quote") or {}).get("ask")
     if ask:
         out["plan_ask"] = ask
-    if v.get("rule_version"):
-        out["rule_version"] = v["rule_version"]
+    out.update({k: v[name] for k, name in (("rule_version", "rule_version"), ("review", "review_id"), ("review_version", "review_version"))
+                if v.get(name)})
     return out

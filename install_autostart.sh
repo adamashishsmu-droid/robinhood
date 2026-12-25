@@ -22,6 +22,10 @@ PY="$(python3 -c 'import sys; print(sys.executable)')"
 TZ_NOW="$(date +%Z)"
 case "$TZ_NOW" in CST|CDT) ;; *) echo "Note: this Mac's clock is on $TZ_NOW, not Central. The 8:25 start uses the Mac's time zone.";; esac
 
+# Run the current release when there is one (release.sh). cd -P settles which one at the start, so a new release can't
+# change a program that is already running.
+RUN="$DEST"
+if [ -L "$HOME/scalp-releases/current" ]; then RUN="$HOME/scalp-releases/current"; fi
 mkdir -p logs "$HOME/Library/LaunchAgents"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DAYS=""
@@ -34,8 +38,9 @@ cat > "$PLIST" <<PL
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>-c</string><string>cd -P "\$0" &amp;&amp; exec "\$@"</string><string>$RUN</string>
     <string>/usr/bin/caffeinate</string><string>-i</string>
-    <string>$PY</string><string>$DEST/scanner.py</string><string>--until-evening</string>
+    <string>$PY</string><string>scanner.py</string><string>--until-evening</string>
   </array>
   <key>WorkingDirectory</key><string>$DEST</string>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

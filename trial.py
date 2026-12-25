@@ -202,30 +202,61 @@ def backtest(records, cfg, t, f, until):
     return s, s["live rules"][f"{cents}c"], sb.edge(records, cfg, cents, since, until)
 
 
-def reviews(today, t, bars, records_fn, cfg, trades, opened, skip=(), path=None):
-    """Decide each review that has come due and has no decision yet, using data up to its own date and
-    nothing later. A decision is saved once, so running this again can't change it."""
+def _left_out(asked, bars, cfg, known):
+    """(days to leave out, why not). Only a day with a hole nobody can explain may go, and only with a reason."""
     import research_store as store
-    out = []
+    for day, why in asked.items():
+        if len(str(why or "").split()) < 3:
+            return {}, f"To leave out {day}, say why in a few words: --because \"...\""
+        if not store.missing(bars, cfg, day, day, (), known):
+            return {}, f"{day} is complete, so it can't be left out."
+    return dict(asked), ""
+
+
+def _basis(t, cfg, bars, due, skip, cents, known):
+    """Everything a decision rests on, saved with it."""
+    import inspect
+    import research_store as store
+    import scalp_backtest as sb
+    draws = inspect.signature(sb.stats).parameters
+    return dict(trial=t["scalp_version"], method=sb.METHOD, since=t["backtest_from"], through=str(due), cost_cents=cents,
+                seed=draws["seed"].default, draws=draws["draws"].default, commit=signals.commit(),
+                settings={s: cfg[s] for s in ("scalp", "market", "tickers", "schedule", "calendar")},
+                data_fingerprint=store.frames_fingerprint(store.up_to(store.leave_out(bars, skip), due)),
+                quiet_slots=sum(map(len, known.values())), left_out={str(d): why for d, why in skip.items()})
+
+
+def reviews(today, t, bars, records_fn, cfg, trades, opened, skip=None, path=None):
+    """Decide each review that has come due and has no decision yet, using data up to its own date and
+    nothing later. A decision is saved once, with what it rests on, so running this again can't change it.
+    skip is {day: why}: a day left out of the first review stays out of the second."""
+    import research_store as store
+    out, known = [], store.quiet_slots()
+    start = store.sessions_before(dt.date.fromisoformat(t["backtest_from"]), 2, cfg)      # the first indicators reach back that far
     for name in ("interim", "final"):
         kept, due = _decisions(t, path), dt.date.fromisoformat(t[f"{name}_review"])
         if today < due or kept.get("stop", {}).get("on", "9999") <= due.isoformat():
             break                        # not due, or already stopped by then; a later stop doesn't rewrite a review
         if name in kept:
             continue
-        gaps = store.missing(bars, cfg, dt.date.fromisoformat(t["backtest_from"]), due, skip)
+        left, no = _left_out({d: why for d, why in (skip or {}).items() if d <= due}, bars, cfg, known)
+        if no:
+            return out, no
+        before = (kept.get("interim", {}).get("basis") or {}).get("left_out", {})
+        left = {**left, **{dt.date.fromisoformat(d): why for d, why in before.items()}}
+        gaps = store.missing(bars, cfg, start, due, left, known)
         if gaps:
             return out, (f"The {name} review ({due}) can't be decided: bars are missing for " + "; ".join(gaps[:5]) +
                          (f" and {len(gaps) - 5} more days" if len(gaps) > 5 else "") +
                          ". The evening job fills gaps for about 60 days. If a day is lost for good, leave it "
-                         "out with --without YYYY-MM-DD; the decision records that.")
+                         "out with --without YYYY-MM-DD --because \"why\"; the decision records that.")
         f = fills(trades, t, opened, due.isoformat())
-        _, live, lead = backtest(records_fn(skip), cfg, t, f, due)
+        _, live, lead = backtest(records_fn(left), cfg, t, f, due)
         if live["avg_r"] is None:
             return out, f"The {name} review ({due}) can't be decided: no backtest trades."
         said = decision(due, t, live, lead, stops(f, t))
         keep(t, name, dict(decision=said, through=str(due), live=live, lead=lead, fills=f,
-                           left_out=[str(d) for d in skip]), path)
+                           basis=_basis(t, cfg, bars, due, left, cost(f, t), known)), path)
         if said.startswith("STOP"):
             keep(t, "stop", {"why": f"{name} review: {said[6:]}", "on": due.isoformat(), "by": "review"}, path)
         out.append(f"{name} review: {said}")
@@ -237,6 +268,7 @@ def main():
     ap.add_argument("--fills", action="store_true")
     ap.add_argument("--without", action="append", default=[], type=dt.date.fromisoformat, metavar="DAY",
                     help="leave out a day whose bars are lost for good")
+    ap.add_argument("--because", default="", metavar="WHY", help="why that day can't be repaired; saved with the decision")
     ap.add_argument("--undo-stop", metavar="WHY", help="after correcting a wrong trade in logs/trades.jsonl")
     args = ap.parse_args()
     if args.undo_stop:
@@ -263,23 +295,34 @@ def main():
         import research_store as store
         import scalp_backtest as sb
         bars, files = store.load_bars()
-        since, built = dt.date.fromisoformat(t["backtest_from"]), []
+        since, built = dt.date.fromisoformat(t["backtest_from"]), {}
+        without = {d: args.because for d in args.without}
 
         def records(skip=()):
-            if not built:
-                built.append(sb.build_records(bars, cfg))
-            return built[0][~built[0]["time"].dt.date.isin(list(skip))]
-        _, waiting = reviews(today, t, bars, records, cfg, trades, opened, args.without)
+            key = tuple(sorted(skip))
+            if key not in built:                # rebuilt without those days, so they feed no later indicator
+                built[key] = sb.build_records(store.leave_out(bars, key), cfg)
+            return built[key]
+        _, waiting = reviews(today, t, bars, records, cfg, trades, opened, without)
         last = max((b.index[-1] for b in bars.values()), default=None)
         if last is not None and last.date() >= since:
-            s, live, lead = backtest(records(args.without), cfg, t, f, None)
-            gaps = store.missing(bars, cfg, since, last.date(), args.without)
-            store.save_run("trial", dict(summary=s, lead=lead, fills=f, missing=gaps),
-                           dict(trial=t, scalp=cfg["scalp"], method=sb.METHOD, left_out=args.without), store.fingerprint(files))
+            s, live, lead = backtest(records(without), cfg, t, f, None)
+            known = store.quiet_slots()
+            gaps = store.missing(bars, cfg, since, last.date(), without, known)
+            other = sb.scan_report(sb.build_scans(store.leave_out(bars, without), cfg, known), cfg, cost(f, t), since)
+            store.save_run("trial", dict(summary=s, lead=lead, fills=f, missing=gaps, second_method=other),
+                           dict(trial=t, scalp=cfg["scalp"], method=sb.METHOD, left_out={str(d): why for d, why in without.items()}), store.fingerprint(files))
             print(f"\nPROGRESS ONLY, not a decision. Backtest on unseen days, {since} to {last.date()}\n" + sb.text(s))
             span = f"95% range {lead['low']:+.3f} to {lead['high']:+.3f}" if lead["low"] is not None else "too few days for a range"
             if lead["diff"] is not None:
                 print(f"lead over the baseline after {cost(f, t)}c: {lead['diff']:+.3f}R, {span}")
+            m = other["live rules"]
+            if m["avg_r"] is not None:
+                print(f"\nFor information only, on the scanner's own clock (method 3): {m['avg_r']:+.3f}R over {m['n']} trades, "
+                      f"{m['unresolved']} unresolved, {m['no_fill']} not filled" + (
+                          "\nThe two methods disagree on whether the rules make money. The registered one still decides."
+                          if s["live rules"][f"{cost(f, t)}c"]["avg_r"] is not None and
+                          (m["avg_r"] > 0) != (s["live rules"][f"{cost(f, t)}c"]["avg_r"] > 0) else ""))
             if gaps:
                 print("Bars missing for " + "; ".join(gaps))
     stopped, kept = live_stop(), _decisions(t)

@@ -260,7 +260,22 @@ def check_trial(cfg):
     return f"scalp rules are still {trial.terms()['scalp_version']}"
 
 
+def check_corrected(cfg):
+    """Rebuilds the corrected test from the saved bars, which takes a minute or two."""
+    import scalp_backtest
+    bars, _ = store.load_bars()
+    if not bars:
+        raise Skip("no saved bars on this computer")
+    if trial.frozen_problem(cfg, trial.terms()):
+        raise Skip("the rules changed, so the old result no longer applies")
+    records = scalp_backtest.build_records(store.up_to(bars, dt.date(2026, 12, 22)), cfg)
+    s = scalp_backtest.summarize(records, cfg, (1,))["live rules"]["1c"]
+    assert (s["n"], round(s["avg_r"], 3)) == (1073, 0.076), s
+    return "the corrected scalp test reproduces: 1,073 trades at +0.076R after 1c"
+
+
 CHECKS = (check_tests, check_settings, check_rules_text, check_path, check_faults, check_sending, check_same_grade, check_backtest, check_trial)
+RESEARCH = (check_same_grade, check_backtest, check_corrected, check_trial)       # python3 verify.py --research
 
 
 def main():
@@ -268,11 +283,13 @@ def main():
     logging.disable(logging.CRITICAL)
     cfg = tomllib.loads((HERE / "config.toml").read_text())
     failed = 0
-    for check in CHECKS:
+    research = "--research" in sys.argv[1:]
+    for check in RESEARCH if research else CHECKS:
         name = check.__name__[6:].replace("_", " ")
         try:
             print(f"OK    {name}: {check(cfg)}", flush=True)
         except Skip as e:
+            failed += research                          # before a permanent decision, a skipped check isn't enough
             print(f"SKIP  {name}: {e}", flush=True)
         except Exception as e:
             failed += 1

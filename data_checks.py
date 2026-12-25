@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 import live_grades as lg
+import market_data
 import rules
 
 CLOCK_SLACK = dt.timedelta(seconds=30)      # how far ahead of this Mac's clock a quote may be
@@ -159,11 +160,20 @@ def source(texts, ticker, now):
     return dict(fetched_at=now.isoformat(), last_bar=done.index[-1].isoformat() if len(done) else None)
 
 
+def check_asked(calls, texts):
+    """Refuse an answer about a stock or bar size that wasn't asked for."""
+    asked = {(s, args.get("interval")) for _, args in calls for s in args["symbols"]}
+    for r in _results(texts):
+        if (r.get("symbol"), r.get("interval") if r.get("bars") else None) not in asked and (r.get("bars") or r.get("quote")):
+            raise lg.DataProblem(f"an answer for {r.get('symbol')} that wasn't asked for")
+
+
 def checked_fetch(ticker, lane, fetch=None, clock=None):
     """A fetcher for live_grades.grade that refuses bad replies. What it accepted last is in its `source`."""
     def go(calls, cfg):
         import scanner
-        texts = (fetch or lg.fetch)(calls, cfg)
+        texts = fetch(calls, cfg) if fetch else market_data.timed(lg.fetch, ticker, lane)(calls, cfg)
+        check_asked(calls, texts)
         now = clock() if clock else dt.datetime.now(scanner.CT)
         check(texts, cfg, ticker, lane, now)
         go.source = source(texts, ticker, now)

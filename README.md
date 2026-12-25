@@ -89,6 +89,8 @@ The monitor only knows what you add. **Run --add after every fill and --close af
 python3 scanner.py --add TICKER LANE SHARES ENTRY STOP TARGET [OPENED-DATE]
 python3 scanner.py --add MUU earnings 60 16.52 12.56 21.48 2026-12-17
 python3 scanner.py --close MUU 21.48        # exit price, so the journal records P&L
+python3 scanner.py --close MUU 21.48 20     # sold only 20 of them; the rest stays open
+python3 scanner.py --add-more MUU 16.40 20  # bought 20 more; the entry becomes the average
 python3 scanner.py --close MUU 5.10 sure    # only when it says the price looks wrong but it's right
 python3 scanner.py --move-stop MUU 16.52    # after you replace the OCO on Fidelity
 python3 scanner.py --watch MU above 806 "MUU recovery level"
@@ -100,6 +102,11 @@ LANE is one of: scalp, catalyst, earnings, pullback, hold. For a holding with no
 use 0 for both. When you move a stop to breakeven, run --move-stop; the +1R alert prints the
 exact command.
 
+A trade in pieces stays one trade in the results, with average prices. Daily loss limits count each piece when it's sold.
+
+To compare your records with Fidelity, download your history there (Activity & Orders, History) and run
+`python3 fidelity.py ~/Downloads/THE-FILE.csv`. It lists what differs and changes nothing.
+
 ### Phone commands (iPhone Shortcuts)
 
 Shortcuts can send these to a private ntfy topic (`topic` under `[commands]` in local.toml).
@@ -110,10 +117,23 @@ Replies arrive as normal alerts. They only read data or log what you already did
 | `status` | Scanner health and agent reviews left |
 | `scan` | A fresh scalp scan |
 | `check TICKER [lane]` | Full agent review, up to 10 a day, separate from the scanner's reviews |
-| `bought TICKER PRICE [SHARES]` | Logs a fill, with stop, target and shares from a GO that reached your phone in the last 30 minutes (swings: today's GO, but send the shares) |
-| `sold TICKER PRICE` | Logs the exit with P&L |
+| `bought TICKER PRICE SHARES [LANE]` | Logs a fill, with lane, stop and target from a GO that reached your phone in the last 30 minutes (swings: today's GO). Send the shares Fidelity filled. Without a GO, a stock that isn't on the scalp list needs its lane too |
+| `more TICKER PRICE SHARES` | You bought more of something you hold |
+| `sold TICKER PRICE [SHARES]` | Logs the exit with P&L. With SHARES, only that part |
 | `skip TICKER [DAYS]` | No new-setup alerts for it: rest of today for scalp ETFs, 7 days for other stocks, or DAYS. Takes up to 5 tickers |
 | `unskip TICKER` | Brings it back early |
+
+Commands are saved in `logs/inbox.json` before they're done, then done in order, once each, even after a restart. A
+change that arrives more than 30 minutes late is refused.
+
+**Signed commands (optional, safer):** anyone who learns the topic name could write to it. To stop that:
+1. Run `python3 commands.py --key`. It prints a key and saves it in local.toml.
+2. In each Shortcut that changes records, build the message in these steps: the command text; the current time as Unix
+   seconds (Format Date, custom `X`, or a Unix-time action); then Generate Hash (SHA256) of `KEY TIME COMMAND` with one space between each.
+3. Send `COMMAND #TIME HASH`, for example `bought TQQQ 50 100 #1766600000 3fa9...`.
+4. Restart the scanner. From then on an unsigned `bought`, `more`, `sold`, `skip` or `unskip` is refused.
+
+If your ntfy topic needs a login, put its access token under `[commands]` as `token = "..."`.
 
 ### Skipping a stock you passed on
 
@@ -274,8 +294,21 @@ against the ask and whether they were held overnight.
 `python3 desk_stats.py 20` shows where setups dropped out over the last 20 days (not reviewed, NO and why, GO,
 bought), how long reviews take, and which version of the review code judged them.
 
+It also shows what the final model changed compared with Python's checks alone, and how each real fill compares with its
+ticket. What nobody recorded, like the bid when you sold, says unknown. The agent scorecard keeps tickets that reached you
+apart from reviews that never did.
+
+`python3 market_data.py` shows how long Robinhood's data takes and how often a reply is incomplete. `--compare SOXL`
+puts Alpaca's bars next to it if you add keys. Reviews use Robinhood only.
+
 ## When something fails
 
+- The scanner notes when a scan, a position check and the phone connection last worked. If one hasn't for 10 to 15
+  minutes in market hours, you get one push, and the dashboard and `--status` say so.
+- A stock you hold with no fresh price for two checks in a row gets one push.
+- **If the Mac itself dies, only an outside service can tell you.** Make a free check at a site like healthchecks.io, set to expect
+  a ping every 5 minutes on weekdays, and put its address in local.toml: `[heartbeat]` then `url = "..."`. The scanner
+  pings it, and reports a failure there when it's running but blind.
 - A daily job (brief, lists, recap, evening check, saving bars) that fails is tried up to 3 times, about 5
   minutes apart. If it still fails you get one push, and the rest of the day goes on.
 - A push is tried 3 times. If it never arrives, the dashboard marks it, and one push lists what you missed once
@@ -287,11 +320,32 @@ bought), how long reviews take, and which version of the review code judged them
 push text, compares live and backtest grades on saved bars, and breaks things on purpose to make sure bad
 data is blocked. It sends nothing. GitHub runs it on every push too. `python3 agents.py --grade SOXL scalp` tests the live Robinhood fetch.
 
+`python3 verify.py --research` also rebuilds the saved backtests from your price archive and fails if any part can't be checked.
+
+## Running from a fixed release (optional)
+
+Normally the programs run from this folder, so an edit here takes effect at the next start, finished or not. With releases they
+run from a tested copy in `~/scalp-releases`:
+
+```
+bash release.sh                 # copy the last commit, test it, point "current" at it
+bash install_autostart.sh       # once each, so both programs start from "current"
+bash install_dashboard.sh
+bash release.sh --back          # go back to the release before
+```
+
+Your trades, settings, logs and archive stay in this folder; a release only links to them. `update.sh` makes a new release by itself.
+
 ## Limits
 
 - **Yahoo data is unofficial.** It can lag a few seconds or be blocked for a while. If no data
   comes back, you get one push for the day and it keeps retrying.
 - **Yahoo sometimes leaves out bid/ask or earnings dates.** The ticket then tells you to check them yourself.
+- **Share-sale filings** come from the SEC's data site. Its company list needs you to say who's asking: put
+  `contact = "you@example.com"` under `[sec]` in local.toml to use it. Without one, the company number comes from Robinhood and is
+  checked against the SEC's own ticker for it, and a mismatch is a NO.
+- **`rules.py` can suggest one share fewer than the ticket** (10.40 with a 10.20 stop: 249 against 250). The ticket's number is
+  the one to use, and it stays within both limits. rules.py is frozen, so this waits for the trial to end.
 - **Lanes 2 and 3 are lists, not tickets.** Whether a catalyst is real takes judgment, so send the lists to Claude to grade.
 - **Holidays and economic releases are typed into `config.toml`.** Add CPI, jobs and Fed times each week.
 

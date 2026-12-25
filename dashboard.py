@@ -12,14 +12,17 @@ Every request needs the access key from local.toml (the link sets it once, then 
 Changes are only accepted from the dashboard's own page, never from another website.
 """
 import argparse
+import contextlib
 import datetime as dt
 import hmac
 import html
 import json
 import logging
 import os
+import ipaddress
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -46,7 +49,7 @@ def load_cfg():
 
 def set_local_section(section, values, path=None):
     """Merge `values` into [section] of local.toml, keeping the other sections as written."""
-    path = Path(path or HERE / "local.toml")
+    path = Path(path or HERE / "local.toml").resolve()       # a release folder only links to it
     text = path.read_text() if path.exists() else ""
     current = tomllib.loads(text).get(section, {}) if text else {}
     current.update(values)
@@ -424,6 +427,7 @@ class App:
         self.ppath = positions_path or pos.PATH
         self.today_fn = today_fn or dt.date.today
         self.token = cfg.get("dashboard", {}).get("token", "")
+        self.csrf = secrets.token_urlsafe(18)      # in every form of this page. Another website can't read it
 
     def _is_key(self, given):
         return bool(self.token) and hmac.compare_digest((given or "").encode(), self.token.encode())
@@ -467,6 +471,10 @@ class App:
                          "Referrer-Policy": "same-origin",      # and no other site may show it inside its own page
                          "Content-Security-Policy": "frame-ancestors 'self' vscode-webview: vscode-file:"}, self.page(
                 query.get("msg", ""))
+        if method == "POST" and not hmac.compare_digest(str(form.get("csrf", "")).encode(), self.csrf.encode()):
+            return 403, {"Content-Type": "text/html; charset=utf-8"}, (
+                "<meta name=viewport content='width=device-width'><p style='font:16px system-ui;padding:16px'>Nothing was changed: "
+                "this page is out of date. <a href=/>Reload it</a> and try again.</p>")
         if method == "POST" and path.startswith("/api/"):
             try:
                 msg = self.action(path[5:], form)
@@ -480,6 +488,8 @@ class App:
     def action(self, name, f):
         today = self.today_fn()
         p = self.ppath
+        # the same form sent twice (a double tap) is one trade; other numbers from the same page are another
+        ref = " ".join(["page", f["once"], name] + [str(f.get(k) or "") for k in ("ticker", "exit", "sold", "price", "shares")]) if f.get("once") else None
         tickers = lambda s: [t for t in re.split(r"[\s,]+", (s or "").upper()) if t]
         if name == "checked-morning":
             m = morning_today(today)
@@ -514,8 +524,13 @@ class App:
         if name == "close":
             t = tickers(f.get("ticker"))[0]
             x = (f.get("exit") or "").strip()
-            pos.close(t, x, path=p)
-            return f"Sold {t} at {float(x):.2f}. Logged in the journal and ledger."
+            n = (f.get("sold") or "").strip() or None
+            left = next((q["shares"] for q in pos.close(t, x, path=p, shares=n, ref=ref)["position"] if q["ticker"] == t), 0)
+            return f"Sold {n + ' ' if left else ''}{t} at {float(x):.2f}{f', {left} left' if left else ''}. Logged in the journal and ledger."
+        if name == "more":
+            t = tickers(f.get("ticker"))[0]
+            held = next(q for q in pos.more(t, f.get("price"), f.get("shares"), path=p, ref=ref)["position"] if q["ticker"] == t)
+            return f"{t}: now {held['shares']} shares, average {held['entry']:.2f}."
         if name == "remove":
             t = tickers(f.get("ticker"))[0]
             pos.remove(t, f.get("reason"), path=p)
@@ -535,6 +550,11 @@ class App:
 
     # ----- HTML -----
     def page(self, msg=""):
+        mark = "<input type=hidden name=from value=page>"
+        return self._page(msg).replace(mark, f"{mark}<input type=hidden name=csrf value='{self.csrf}'>"
+                                       f"<input type=hidden name=once value='{secrets.token_hex(8)}'>")
+
+    def _page(self, msg=""):
         import scanner
         e = html.escape
         today = self.today_fn()
@@ -555,7 +575,10 @@ class App:
             mkt = f"<span class=pill>Opens {scanner.clock(w['open'])} CT</span>"
         else:
             mkt = "<span class=pill>Market closed</span>"
-        if pid:
+        blind = scanner.health_problems(scanner.read_health(), now, self.cfg) if pid else []
+        if blind:
+            scn = "<span class='pill bad'><i></i>" + e("Scanner: " + "; ".join(blind)) + "</span>"
+        elif pid:
             scn = "<span class='pill ok'><i></i>Scanner running</span>"
         elif w and ev and now < ev:
             scn = "<span class='pill bad'><i></i>Scanner stopped</span>"
@@ -611,7 +634,11 @@ class App:
   <div class=pos-actions>
     <form method=post action=/api/close class=inline-form onsubmit="return confirm('Record {e(t)} as sold? Do this after it fills on Fidelity.')">
       <input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
-      <input name=exit placeholder="Exit price" inputmode=decimal required><button class=ghost>Sold it</button></form>
+      <input name=exit placeholder="Exit price" inputmode=decimal required>
+      <input name=sold placeholder="Shares (all {p['shares']})" inputmode=numeric><button class=ghost>Sold it</button></form>
+    <form method=post action=/api/more class=inline-form><input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
+      <input name=price placeholder="Bought more at" inputmode=decimal required><input name=shares placeholder=Shares inputmode=numeric required>
+      <button class=ghost>Add</button></form>
     <form method=post action=/api/remove class=inline-form><input type=hidden name=from value=page><input type=hidden name=ticker value='{e(t)}'>
       <input name=reason placeholder="Wrong entry? Say why" required><button class=ghost>Remove</button></form>
     {f"""<form method=post action=/api/move-stop class=inline-form><input type=hidden name=from value=page>
@@ -869,7 +896,7 @@ background:linear-gradient(90deg,color-mix(in srgb,var(--down) 35%,transparent),
 .bracket .fill{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:color-mix(in srgb,var(--earnings) 40%,transparent)}
 .bracket .entry{position:absolute;top:-4px;bottom:-4px;width:2px;margin-left:-1px;background:var(--muted)}
 .bracket .now{position:absolute;top:50%;width:11px;height:11px;margin:-5.5px 0 0 -5.5px;border-radius:50%;background:var(--text);border:2px solid var(--card)}
-.pos-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px} .pos-actions .inline-form{flex:1;min-width:180px;margin:0}
+.pos-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px} .pos-actions .inline-form{flex:1 1 300px;margin:0}
 .pos-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
 .alerts{display:flex;flex-direction:column;gap:4px}
 .alert{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--hold);border-radius:6px}
@@ -919,7 +946,7 @@ body{padding-left:12px;padding-right:12px} .top{margin:0 -12px 12px;padding:4px 
 
 # ---------- HTTP wrapper ----------
 def hide_key(line):
-    return re.sub(r"([?&](?:k|t)=)[^&\s\"]+", r"\1***", line)
+    return re.sub(r"([?&](?:k|t|csrf)=)[^&\s\"]+", r"\1***", line)
 
 
 def make_handler(app):
@@ -959,6 +986,43 @@ def make_handler(app):
         def log_message(self, fmt, *args):
             log.info("%s %s", self.address_string(), hide_key(fmt % args))
     return Handler
+
+
+PRIVATE = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]      # the first is Tailscale
+
+
+def addresses(cfg):
+    """Where to listen: this Mac, plus the one private address your phone uses. Never every network."""
+    out, host = ["127.0.0.1"], urllib.parse.urlsplit(cfg.get("dashboard", {}).get("url") or "").hostname
+    if host:
+        try:
+            ip = socket.gethostbyname(host)
+            if any(ipaddress.ip_address(ip) in n for n in PRIVATE):
+                out.append(ip)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def serve_phone(cfg, port, handler, sleep=time.sleep):
+    """Listen on the phone's address too. Tailscale may start after the dashboard and a home address can change, so look
+    again every minute."""
+    told, server, at = False, None, None
+    while True:
+        ip = next(iter(addresses(cfg)[1:]), None)
+        if server and ip and ip != at:
+            server.shutdown()
+            server.server_close()
+            server = None
+        if ip and not server:
+            with contextlib.suppress(OSError):
+                server, at = ThreadingHTTPServer((ip, port), handler), ip
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                log.info("dashboard on your private network too")
+        if not server and not told:
+            told = True
+            log.warning("the phone address isn't up or isn't private: this Mac only, trying again every minute")
+        sleep(60)
 
 
 def links(cfg):
@@ -1012,10 +1076,11 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S",
                         handlers=[logging.StreamHandler(), logging.FileHandler(LOGS / "dashboard.log")])
     port = cfg["dashboard"].get("port", DEFAULT_PORT)
-    # laptop-only unless a phone address (Tailscale) is set up
-    host = "0.0.0.0" if cfg["dashboard"].get("url") else "127.0.0.1"
-    server = ThreadingHTTPServer((host, port), make_handler(App(cfg)))
-    log.info("dashboard on %s:%s (Ctrl+C to stop)", "all networks" if host == "0.0.0.0" else "this Mac only", port)
+    handler = make_handler(App(cfg))
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    log.info("dashboard on this Mac, port %s (Ctrl+C to stop)", port)
+    if cfg["dashboard"].get("url"):
+        threading.Thread(target=serve_phone, args=(cfg, port, handler), daemon=True).start()
     for ln in links(cfg):
         log.info(hide_key(ln))
     server.serve_forever()

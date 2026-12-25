@@ -4,8 +4,9 @@ Commands (case doesn't matter):
     status              scanner health, market, MUU levels, agent reviews left
     scan                a fresh scalp scan, top setups with what failed
     check TICKER [LANE] full agent review (GO/NO + ticket), separate from the scanner's budget
-    bought TICKER PRICE [SHARES]   log a fill: stop/target/shares come from a GO sent in the last 30 minutes
-    sold TICKER PRICE              log the exit: P&L and R go to the journal and ledger
+    bought TICKER PRICE SHARES [LANE]  log a fill: lane, stop and target come from a GO sent in the last 30 minutes
+    more TICKER PRICE SHARES           you bought more of something you hold
+    sold TICKER PRICE [SHARES]         log the exit, or a part of it: P&L and R go to the journal and ledger
     skip TICKER [TICKER...] [DAYS] no new-setup alerts: scalp ETFs for today, others 7 days, or DAYS
     unskip TICKER [TICKER...]      bring it back early
 
@@ -13,9 +14,12 @@ Replies go to the normal alerts topic, so they show up in the ntfy app like any 
 Nothing here can place, change or cancel an order: bought/sold only record what you
 already did on Fidelity (positions.toml, the journal and LEDGER.md), and each one is
 confirmed back to you. The topic name is random
-and lives in local.toml ([commands] topic), which is never committed.
+and lives in local.toml ([commands] topic), which is never committed. Anyone who learns the topic could write to it, so
+`python3 commands.py --key` makes a key that bought, more, sold, skip and unskip must be signed with from then on.
 """
 import datetime as dt
+import hashlib
+import hmac
 import json
 import os
 import logging
@@ -30,6 +34,7 @@ from pathlib import Path
 log = logging.getLogger("scanner")
 HERE = Path(__file__).parent
 USAGE = HERE / "logs" / "command_usage.json"
+INBOX = HERE / "logs" / "inbox.json"
 LANES = ("scalp", "pullback", "catalyst", "earnings")
 TICKER = re.compile(r"^[A-Z]{1,5}$")
 TEST = "TEST"          # practice ticker for the Shortcuts: replies like a real fill, writes nothing
@@ -54,17 +59,22 @@ def parse(text):
         if not TICKER.match(t) or (lane and lane not in LANES):
             return None, "bad ticker or lane"
         return "check", (t, lane)
-    if cmd in ("bought", "sold") and len(words) in (3, 4) and not (cmd == "sold" and len(words) == 4):
+    lane = None
+    if cmd == "bought" and len(words) == 5:
+        lane = words.pop().lower()
+        if lane not in LANES + ("hold",):
+            return None, "bad lane"
+    if cmd in ("bought", "sold", "more") and len(words) in (3, 4) and not (cmd == "more" and len(words) == 3):
         t, px = words[1].upper().lstrip("$"), words[2]
         sh = words[3] if len(words) == 4 else None
         if not TICKER.match(t) or not PRICE.match(px) or float(px.lstrip("$")) <= 0:
             return None, "bad ticker or price"
-        if sh is not None and not (sh.isdigit() and 0 < int(sh) <= 100000):
+        if sh is not None and not (sh.isascii() and sh.isdigit() and 0 < int(sh) <= 100000):
             return None, "bad share count"
-        return cmd, (t, float(px.lstrip("$"))) + ((int(sh),) if sh else ())
+        return cmd, (t, float(px.lstrip("$"))) + ((int(sh),) if sh else ()) + ((lane,) if lane else ())
     if cmd in ("skip", "unskip") and len(words) >= 2:
         names, days = words[1:], None
-        if cmd == "skip" and names[-1].isdigit():
+        if cmd == "skip" and names[-1].isascii() and names[-1].isdigit():
             days = int(names.pop())
             if not 1 <= days <= 90:
                 return None, "bad number of days"
@@ -73,6 +83,96 @@ def parse(text):
             return None, "bad ticker"
         return cmd, (names, days) if cmd == "skip" else (names,)
     return None, "unknown command"
+
+
+RECORDS = ("bought", "more", "sold", "skip", "unskip")          # what changes your records
+SIGNED = re.compile(r"^(.*\S)\s+#(\d{9,11})\s+([0-9a-f]{64})$", re.S)
+SKEW, STALE = 300, 1800                     # seconds: how far off a signature's time may be, and when a change is too old
+
+
+def signature(text, at, key):
+    return hashlib.sha256(f"{key} {at} {text}".encode()).hexdigest()
+
+
+def unsign(text, key, now):
+    """(the command, True if it was signed with the key just now). "bought TQQQ 50 100 #1766600000 <hash>"."""
+    m = SIGNED.match((text or "").strip())
+    if not m:
+        return (text or "").strip(), False
+    said, at, given = m.group(1), int(m.group(2)), m.group(3)
+    return said, bool(key) and hmac.compare_digest(given, signature(said, at, key)) and abs(now - at) <= SKEW
+
+
+class Inbox:
+    """Every phone command, saved before it's done (logs/inbox.json). Changes to your records are done one at a time in the
+    order they came, once each, and one left over from a crash is done after the restart."""
+    KEEP = 200
+
+    def __init__(self, path=None):
+        self.path = Path(path or INBOX)
+        self.lock, self.news = threading.Lock(), threading.Event()
+        try:
+            d = json.loads(self.path.read_text())
+            self.since, self.rows = d["since"], d["rows"]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.since, self.rows = None, []
+
+    def _save(self):
+        self.path.parent.mkdir(exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump({"since": self.since, "rows": self.rows[-self.KEEP:]}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def add(self, mid, at, text):
+        """Save one message. False if it was here before: ntfy can repeat one, and a signed one can be sent again by others."""
+        m = SIGNED.match((text or "").strip())
+        with self.lock:
+            if any(r["id"] == mid or (m and r["sig"] == m.group(3)) for r in self.rows):
+                return False
+            self.rows.append(dict(id=mid, at=at, text=text, sig=m.group(3) if m else None, state="waiting"))
+            before, self.since = self.since, mid
+            try:
+                self._save()
+            except OSError:                        # ntfy will send it again, so it mustn't look like a repeat then
+                self.rows.pop()
+                self.since = before
+                raise
+        self.news.set()
+        return True
+
+    def receive(self, message):
+        return self.add(message["id"], float(message.get("time") or time.time()), message.get("message", ""))
+
+    def waiting(self):
+        with self.lock:
+            return [r for r in self.rows if r["state"] == "waiting"]
+
+    def work(self, desk):
+        """Do everything that's waiting, oldest first. A crash in the middle leaves it waiting: buying what is already open
+        and selling what isn't are both refused, so doing it again is safe."""
+        for r in self.waiting():
+            try:
+                desk.take(r)
+            except Exception as e:                 # one bad message can't hold up a sale behind it
+                log.exception("a phone command failed")
+                desk.push("A phone command wasn't done", f"{type(e).__name__}. Check your records on the dashboard, then send it again.")
+            with self.lock:
+                r["state"] = "done"
+                self._save()
+
+    def run(self, desk):
+        while True:
+            self.news.wait()
+            self.news.clear()
+            try:
+                self.work(desk)
+            except Exception:
+                log.exception("phone commands stopped for a moment")
+                time.sleep(5)
+                self.news.set()
 
 
 def checks_used(today, path=None):
@@ -103,15 +203,40 @@ class Commands:
         self.s, self.now_fn, self.push = scanner, now_fn, push
         self.lock = threading.Lock()             # slow commands: one at a time, 15 s apart
         self.records = threading.Lock()          # trade records: in order, never refused
-        self.last = 0.0
+        self.last, self.ref = 0.0, None
         self.positions_path = self.verdicts_path = None      # tests point these at temp files
 
-    def handle(self, text):
+    def take(self, row):
+        """One saved message: check its signature and age, then do it. Reading (status, scan, check) goes to its own thread
+        and is dropped when late; the lock keeps it to one at a time."""
+        now, key = self.now_fn().timestamp(), str(self.s.cfg.get("commands", {}).get("key") or "")
+        text, ok = unsign(row["text"], key, row["at"])
+        cmd = parse(text)[0]
+        late = now - row["at"]
+        if cmd not in RECORDS:
+            if late <= 120:
+                threading.Thread(target=self.handle, args=(text,), daemon=True).start()
+            return
+        if key and not ok:
+            log.warning("phone: a %s without the right signature was refused", cmd)
+            return self.push("Refused: a change without the right signature", "Nothing was changed. If it was you, update the "
+                             "Shortcut with the key, or make the change on the dashboard.")
+        import positions as pos
+        state = pos.recorded(row["id"], **self.pos_kw())
+        if state == "whole":                       # it stopped before the reply went out
+            return self.push(f"Already recorded: {text[:60]}", "It was saved before the scanner stopped. Nothing more to do.")
+        if late > STALE and not state:             # one that's half recorded is always finished
+            return self.push(f"Not done: {text[:60]}", f"It arrived {late / 60:.0f} minutes late, so nothing was changed. If it's "
+                             "still right, send it again.")
+        self.handle(text, row["id"])
+
+    def handle(self, text, ref=None):
+        """ref: the message's own id, kept with a trade so the same message can't be recorded twice."""
         cmd, args = parse(text)
         if cmd is None:
             log.info("phone command ignored (%s): %r", args, (text or "")[:40])
             return
-        fast = cmd in ("bought", "sold", "skip", "unskip")      # never wait for a review or get turned away
+        fast = cmd in RECORDS      # never wait for a review or get turned away
         lock = self.records if fast else self.lock
         if not lock.acquire(blocking=fast):
             return self.push("Busy", "Still working on the last command. Try again in a minute.")
@@ -120,17 +245,21 @@ class Commands:
                 if self.last and time.monotonic() - self.last < 15:
                     return self.push("Slow down", "One check, scan or status every 15 seconds.")
                 self.last = time.monotonic()
+            if fast:
+                self.ref = ref
             log.info("phone command: %s %s", cmd, " ".join(str(a) for a in args if a is not None))
             getattr(self, "do_" + cmd)(*args)
         except Exception as e:
             log.exception("phone command %s failed", cmd)
-            self.push(f"{cmd} failed", f"{type(e).__name__}: {e}"[:300])
+            self.push(f"{cmd} failed", str(e)[:300] if type(e) is ValueError else       # ours; other errors can quote an address
+                      f"{type(e).__name__}. The details are in logs/scanner.log on the Mac.")
         finally:
             lock.release()
 
     def do_help(self):
         self.push("Desk commands", "status · scan · check TICKER [lane]\n"
-                  "bought TICKER PRICE [SHARES] · sold TICKER PRICE\n"
+                  "bought TICKER PRICE SHARES [LANE] · more TICKER PRICE SHARES\n"
+                  "sold TICKER PRICE [SHARES]\n"
                   "skip TICKER [DAYS] · unskip TICKER\n"
                   "check uses a full agent review (about a minute), "
                   f"{self.s.cfg.get('commands', {}).get('checks_per_day', 5)} a day.")
@@ -226,7 +355,7 @@ class Commands:
         title, body = agents.format_verdict(v, cfg, sc.clock(w["flat"]) if w else None)
         agents.publish(cfg, v, title, body, self.push, clock=self.now_fn, priority="high" if agents.actionable(cfg, v) else "default")
 
-    def do_bought(self, ticker, price, shares=None):
+    def do_bought(self, ticker, price, shares=None, said=None):
         import positions as pos
         import scanner as sc
         import signals
@@ -245,26 +374,30 @@ class Commands:
                                                 for lane in ("catalyst", "pullback")) if v), None)
         scalp_names = set(cfg["tickers"]["bull"]) | set(cfg["tickers"]["inverse"])
         notes = []
+        lane = said or ("scalp" if ticker in scalp_names else None)
+        if not shares:                                         # a ticket is a plan, and part of it may have filled
+            return self.push(f"Not logged: {ticker}", "Send the shares Fidelity filled too, e.g. bought "
+                             f"{ticker} {price:g} {int(go['ticket']['shares']) if go else 50}." + (" That is the ticket's size." if go else ""))
+        if said and said != (go or old or {}).get("lane"):
+            go = old = None
         if go:
             k, lane = go["ticket"], go["lane"]
-            shares = shares or int(k["shares"])
             stop = float(k["stop"])
             # scalps: keep the ticket's stop, target = fill x 1.012 (the ticket's "different fill?" rule)
             target = round(price * (1 + cfg["scalp"]["target_pct"] / 100), 2) if lane == "scalp" else float(k["target"])
             if price > k["entry"] * 1.005:
                 notes.append(f"Fill {price:.2f} is above the ticket's {k['entry']:.2f} limit.")
-        elif old and shares:
+        elif old:
             k, lane = old["ticket"], old["lane"]
             stop, target = float(k["stop"]), float(k["target"])
             notes.append(f"Stop and target are from today's earlier {lane} GO. Check the share count against your risk.")
         else:
-            lane = "scalp" if ticker in scalp_names else "pullback"
+            if not lane:
+                return self.push(f"Not logged: {ticker}", f"There's no GO for it, so say which lane it is, e.g. bought {ticker} {price:g} {shares} "
+                                 f"catalyst. Lanes: {', '.join(pos.LANES)}.")
             stop = target = 0.0
             notes.append(f"No GO for {ticker} in the last {signals.LINK_MINUTES} minutes, so no stop/target was set: "
                          "add them on the dashboard.")
-            if not shares:
-                return self.push(f"Not logged: {ticker}", f"No GO in the last {signals.LINK_MINUTES} minutes to take the share count from. "
-                                 f"Send the price, a space, then shares, e.g. {price:.2f} 50.")
         if stop >= price:
             notes.append(f"Stop {stop:.2f} is at or above the fill: check it on Fidelity.")
         open_now = [p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker]
@@ -272,8 +405,8 @@ class Commands:
             p = open_now[0]
             return self.push(f"Not logged: {ticker} is already open",
                              f"On the desk: {p['shares']} @ {p['entry']:g}, stop {p['stop']:g}, target {p['target']:g}. "
-                             "Send Sold first. If the entry is wrong, remove it on the dashboard.")
-        pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), plan=go, **self.pos_kw())
+                             f"Bought more of it? Send: more {ticker} {price:g} {shares}. If the entry is wrong, remove it on the dashboard.")
+        pos.add(ticker, lane, shares, price, stop, target, now.date().isoformat(), plan=go, ref=self.ref, **self.pos_kw())
         new = next(p for p in pos.load(**self.pos_kw())["position"] if p["ticker"] == ticker)
         if new.get("signal") == "own":
             notes.append("Logged as your own idea.")
@@ -289,7 +422,21 @@ class Commands:
                          + (f" Flat by {sc.clock(sc.windows(now, cfg)['flat'])} CT." if lane == "scalp" and sc.windows(now, cfg) else ""))
         self.push(f"Logged: bought {shares} {ticker} @ {price:.2f} ({lane})", "\n".join(lines + notes))
 
-    def do_sold(self, ticker, price):
+    def do_more(self, ticker, price, shares):
+        import positions as pos
+        if ticker == TEST:
+            return self.push(f"Test OK: bought {shares} more TEST @ {price:.2f}", "Nothing was saved.")
+        kw = self.pos_kw()
+        if ticker not in pos.held_tickers(pos.load(**kw)):
+            return self.push(f"Not logged: {ticker}", f"{ticker} isn't an open position on the desk. For a new one, send bought.")
+        p = next(p for p in pos.more(ticker, price, shares, ref=self.ref, **kw)["position"] if p["ticker"] == ticker)
+        risk = (p["entry"] - p["stop"]) * p["shares"] if 0 < p["stop"] < p["entry"] else None
+        cap = self.s.cfg["scalp" if p["lane"] == "scalp" else "pullback"]["max_risk"]
+        self.push(f"Logged: bought {shares} more {ticker} @ {price:.2f}", f"{p['shares']} held, average {p['entry']:.2f}. Change the OCO on "
+                  f"Fidelity to {p['shares']} shares." + (f"\nRisk ${risk:,.2f} is over the ${cap:,.0f} limit for this lane."
+                                                          if risk and p["lane"] in ("scalp", "pullback", "catalyst") and risk > cap + 0.005 else ""))
+
+    def do_sold(self, ticker, price, shares=None):
         import positions as pos
         import scanner as sc
         if ticker == TEST:
@@ -299,15 +446,21 @@ class Commands:
         if not held:
             return self.push(f"Not logged: {ticker}", f"{ticker} isn't an open position on the desk.")
         p = held[0]
-        pos.close(ticker, price, **kw)
-        pnl = (price - p["entry"]) * p["shares"]
+        left = next((q["shares"] for q in pos.close(ticker, price, shares=shares, ref=self.ref, **kw)["position"] if q["ticker"] == ticker), 0)
+        n = shares if left else p["shares"]
+        pnl = (price - p["entry"]) * n
         r, basis = pos.r_multiple(p, price)
         lines = [f"P&L {sc.money_str(pnl)}"
                  + (f" ({r:+.2f}R{' vs the planned stop' if basis == 'plan' else ''})" if r is not None else "")
-                 + f" = ({price:.2f} - {p['entry']:.2f}) x {p['shares']}"]
+                 + f" = ({price:.2f} - {p['entry']:.2f}) x {n}"]
+        if left:
+            lines.append(f"{left} left: change the OCO on Fidelity to {left} shares.")
+        elif p.get("parts"):
+            whole = pos.journal(**kw)[-1]
+            lines.append(f"Whole trade: {sc.money_str(whole['pnl'])}" + (f" ({whole['r']:+.2f}R)" if whole["r"] is not None else ""))
         if p["lane"] == "scalp":
             lines.append(f"Scalps today: {sc.money_str(pos.realized_today('scalp', self.now_fn().date(), **kw))}")
-        self.push(f"Logged: sold {p['shares']} {ticker} @ {price:.2f}", "\n".join(lines))
+        self.push(f"Logged: sold {n} {ticker} @ {price:.2f}", "\n".join(lines))
 
     def do_skip(self, names, days=None):
         """Passed on it: no new-setup alerts. Alerts on a position you hold keep coming."""
@@ -338,33 +491,51 @@ class Commands:
         return {"path": self.positions_path} if self.positions_path else {}
 
 
-def listen(cfg, handle, stop=None, opener=None, sleep=time.sleep):
-    """Follow the command topic forever (ntfy JSON stream); call handle(text) per new message."""
+def listen(cfg, handle, stop=None, opener=None, sleep=time.sleep, since=None, alive=lambda: None):
+    """Follow the command topic forever (ntfy JSON stream); call handle(message) for each. It moves on only after handle
+    returns, so a command that couldn't be saved is asked for again. since: the last one already saved."""
     c = cfg.get("commands", {})
     topic = c.get("topic")
     if not topic:
         return
     server = cfg["alerts"].get("ntfy_server", "https://ntfy.sh").rstrip("/")
-    since = str(int(time.time()))                # only commands sent after the scanner started
+    since = since or str(int(time.time()))       # the first time: only commands sent from now on
+    headers = {"User-Agent": "desk-scanner", **({"Authorization": f"Bearer {c['token']}"} if c.get("token") else {})}
     opener = opener or urllib.request.build_opener()
     wait = 5
     while not (stop and stop.is_set()):
         url = f"{server}/{urllib.parse.quote(topic)}/json?since={since}"
         try:
-            with opener.open(urllib.request.Request(url, headers={"User-Agent": "desk-scanner"}), timeout=90) as resp:
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=90) as resp:
                 wait = 5
+                alive()
                 for raw in resp:
                     if stop and stop.is_set():
                         return
+                    alive()                      # ntfy sends something every 45 seconds
                     try:
                         m = json.loads(raw)
                     except ValueError:
                         continue
                     if m.get("event") != "message":
                         continue
+                    handle(m)
                     since = m.get("id") or since
-                    handle(m.get("message", ""))
         except Exception as e:
             log.info("command listener reconnecting in %ss (%s)", wait, type(e).__name__)
             sleep(wait)
             wait = min(wait * 2, 120)
+
+
+def make_key():
+    import dashboard
+    key = secrets.token_hex(16)
+    dashboard.set_local_section("commands", {"key": key})
+    return key
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] != ["--key"]:
+        sys.exit("python3 commands.py --key    makes the key your Shortcuts sign changes with (README, Signed commands)")
+    print(f"Key: {make_key()}\nSaved in local.toml. Restart the scanner after the Shortcuts use it: unsigned changes are refused from then on.")

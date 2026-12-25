@@ -24,7 +24,7 @@ flatters them. The edge isn't proven.
 
 `python3 trial.py` makes each decision the first time you run it after that day's bars are saved. It uses data
 up to the review date and nothing later, even if you run it late, and the decision never changes. It refuses
-to decide if a scalp rule changed or a trading day's bars are missing. Any other run is progress, not a verdict.
+to decide if a scalp rule changed or any 5-minute bar is missing without an explanation. Any other run is progress, not a verdict.
 
 **Pass:** after costs, the 95% range is above zero for the live rules *and* for their lead over the baseline.
 **Fail:** anything else. Stop the lane, or cut it to half risk ($25) as a hobby-sized trade.
@@ -61,5 +61,24 @@ errors, found by an outside review, and they were fixed without running the test
 
 The corrected baseline averages −0.002R after 1¢, and the live rules' lead over it is +0.079R (+0.019 to +0.134).
 These are still the days that picked the rules, so none of this is proof.
+
+## Dec 24, 2026: four choices made before any trial result was looked at
+The rules, dates, costs and pass marks didn't change. An outside audit raised these, and the owner approved them.
+Only results from days up to Dec 22 were used to discuss them.
+1. **The registered test (method 2) decides.** A second one (method 3) is shown beside it for information. It decides only
+   when the scanner really scans (8:45 to 2:05, or 11:05 on half days), won't buy in a bar with no trades, and calls a
+   trade unresolved if a missing bar could hide its stop or its exit.
+2. **If the two disagree, method 2 still decides,** and the review says they disagree.
+3. **A review waits until the prices are complete.** Every 5-minute bar must be saved, or Robinhood must have confirmed
+   that nothing traded in it. A day can be left out only if it really has a hole, and with a written reason:
+   `python3 trial.py --without DAY --because "why"`. That day also stays out of the final review and feeds no later
+   indicator. Real trades and the $500 stop still count on such a day.
+4. **Unrounded numbers are compared with the pass marks.** Rounding is only for reading.
+
+Each decision is saved with what it rests on: method, settings, costs, a fingerprint of the prices, and days left out.
+
+**Trades bought or sold in pieces** (Dec 24, before any such trade). One position is one trade, however many fills it took. It counts
+towards the $500 limit when its last share is sold, with its whole P&L. Its slippage counts once, at the first fill. The daily loss limit counts
+each piece when it's sold.
 
 Run `python3 trial.py` for the current numbers.

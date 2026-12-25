@@ -166,9 +166,17 @@ def day_recap(data, prices, refs, todays_alerts, trades, checked, skipped, now, 
     def trade_line(act, t):
         if act == "opened":
             return f"Bought {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"
+        if act == "bought_more":
+            return f"Bought {t['added']} more {t['ticker']} @ {t['price']:.2f}"
+        if act == "sold_part":
+            return f"Sold {t['sold']} {t['ticker']} ({t['lane']}) @ {t['exit']:.2f}: {money(t['pnl'])}, {t['shares']} left"
+        if act == "adjusted":
+            return f"Corrected {t['ticker']} to {t['shares']} shares"
         if act == "stop":
             return f"Moved {t['ticker']} stop {t.get('old_stop', 0):.2f} -> {t['stop']:.2f}"
         if "exit" in t:
+            if "pnl_last" in t:
+                return f"Sold {t['shares_last']} {t['ticker']} ({t['lane']}) @ {t['exit_last']:.2f}: {money(t['pnl_last'])}, whole trade {money(t['pnl'])}"
             return (f"Sold {t['ticker']} ({t['lane']}) {t['shares']} @ {t['exit']:.2f}: "
                     f"{'-' if t['pnl'] < 0 else '+'}${abs(t['pnl']):,.2f}")
         return f"Closed {t['ticker']} ({t['lane']}) {t['shares']} @ {t['entry']:.2f}"

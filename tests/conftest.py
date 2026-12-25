@@ -6,6 +6,7 @@ import pytest
 import agents
 import alerts
 import data
+import market_data
 import positions
 import trial
 
@@ -31,5 +32,7 @@ def no_outside_calls(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(positions, "_lock", lock)
     # and no push, ping or line in the real alert history
     monkeypatch.setattr(alerts.urllib.request, "urlopen", blocked)
-    monkeypatch.setattr(alerts, "heartbeat", lambda cfg: False)
+    monkeypatch.setattr(alerts, "heartbeat", lambda cfg, *a: False)
+    monkeypatch.setattr(market_data, "LOG", tmp_path_factory.mktemp("fetches") / "fetches.jsonl")
+    monkeypatch.setattr(agents, "LOGS", tmp_path_factory.mktemp("logs"))
     monkeypatch.setattr(alerts, "HISTORY", tmp_path_factory.mktemp("history") / "alerts.jsonl")

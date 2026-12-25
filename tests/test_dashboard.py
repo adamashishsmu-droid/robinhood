@@ -56,18 +56,18 @@ def test_buttons_change_positions_file(tmp_path, monkeypatch):
     assert s == 200 and "META" in msg
     assert pos.checked(pos.load(p), TODAY) == {"META", "DIS"}
     assert pos.checked(pos.load(p), TODAY + dt.timedelta(days=1)) == set()
-    s, h, _ = app.handle("POST", "/api/skip", {}, {"from": "page", "ticker": "ups", "days": "7"}, ck)
+    s, h, _ = app.handle("POST", "/api/skip", {}, {"from": "page", "csrf": app.csrf, "ticker": "ups", "days": "7"}, ck)
     assert s == 303 and "Skipping%20UPS" in h["Location"]
-    app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "nvda", "lane": "pullback", "shares": "10",
+    app.handle("POST", "/api/add", {}, {"from": "page", "csrf": app.csrf, "ticker": "nvda", "lane": "pullback", "shares": "10",
                                         "entry": "100", "stop": "95", "target": "110"}, ck)
     assert "NVDA" in pos.held_tickers(pos.load(p))
-    app.handle("POST", "/api/close", {}, {"from": "page", "ticker": "NVDA"}, ck)
+    app.handle("POST", "/api/close", {}, {"from": "page", "csrf": app.csrf, "ticker": "NVDA"}, ck)
     assert "NVDA" in pos.held_tickers(pos.load(p))                  # an empty price is not a sale
-    app.handle("POST", "/api/remove", {}, {"from": "page", "ticker": "NVDA", "reason": "wrong ticker"}, ck)
+    app.handle("POST", "/api/remove", {}, {"from": "page", "csrf": app.csrf, "ticker": "NVDA", "reason": "wrong ticker"}, ck)
     assert "NVDA" not in pos.held_tickers(pos.load(p))
-    s, h, _ = app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "x"}, ck)
+    s, h, _ = app.handle("POST", "/api/add", {}, {"from": "page", "csrf": app.csrf, "ticker": "x"}, ck)
     assert "Error" in h["Location"]
-    assert app.handle("POST", "/api/close", {}, {"ticker": "AMAT"}, {})[0] == 403
+    assert app.handle("POST", "/api/close", {}, {"ticker": "AMAT", "csrf": app.csrf}, {})[0] == 403
 
 
 def test_local_toml_section_merge(tmp_path):
@@ -172,10 +172,10 @@ def test_scorecard_card(tmp_path, monkeypatch):
 def test_sold_with_exit_price_feeds_journal_and_ledger(tmp_path, monkeypatch):
     app, p = make_app(tmp_path, monkeypatch)
     ck = {"k": "secret-key"}
-    app.handle("POST", "/api/add", {}, {"from": "page", "ticker": "nvda", "lane": "pullback", "shares": "10",
+    app.handle("POST", "/api/add", {}, {"from": "page", "csrf": app.csrf, "ticker": "nvda", "lane": "pullback", "shares": "10",
                                         "entry": "100", "stop": "95", "target": "110"}, ck)
-    app.handle("POST", "/api/move-stop", {}, {"from": "page", "ticker": "NVDA", "stop": "100"}, ck)
-    s, h, _ = app.handle("POST", "/api/close", {}, {"from": "page", "ticker": "NVDA", "exit": "107.50"}, ck)
+    app.handle("POST", "/api/move-stop", {}, {"from": "page", "csrf": app.csrf, "ticker": "NVDA", "stop": "100"}, ck)
+    s, h, _ = app.handle("POST", "/api/close", {}, {"from": "page", "csrf": app.csrf, "ticker": "NVDA", "exit": "107.50"}, ck)
     assert "Sold%20NVDA%20at%20107.50" in h["Location"]
     j = pos.journal(p)
     assert j[-1]["pnl"] == 75.0 and j[-1]["r"] == 1.5           # (107.5-100)*10; R uses the ORIGINAL stop 95

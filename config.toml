@@ -177,8 +177,11 @@ enabled = true
 daily_cap = 21                   # reviews per day in total; after that, one notice and setups go to the dashboard
 idea_reviews = 3                 # morning ideas reviewed at 8:40
 swing_reserve = 3                # kept for pullback/catalyst swings
-scalp_burst = 2                  # scalp reviews available at 8:45; the rest unlock evenly until 2:10
-min_scanner_score = 8            # only setups the scanner scores 8+ (9 for scalps after 1:00) get a review
+scalp_burst = 2                  # scalp reviews available at 8:45; the rest unlock evenly until 2:05, the last
+                                 # scan whose ticket can still be used
+min_scanner_score = 8            # only setups the scanner scores 8+ (9 for scalps after 1:00) get a review. Scalps go by
+                                 # [scalp] score_after and strict_score instead; this one is for the other lanes
+reject_samples = 0               # setups Yahoo ruled out that are graded on Robinhood data anyway, per day (each a small Claude call)
 repeat_minutes = 60              # don't re-review a ticker within this unless its score goes up
 model = "sonnet"                 # verifier + orchestrator
 news_model = "haiku"             # news/catalyst + evening review

@@ -10,6 +10,10 @@ fi
 cd "$DIR"
 PY="$(python3 -c 'import sys; print(sys.executable)')"
 "$PY" dashboard.py --setup >/dev/null
+# Run the current release when there is one (release.sh). cd -P settles which one at the start, so a new release can't
+# change a program that is already running.
+RUN="$DIR"
+if [ -L "$HOME/scalp-releases/current" ]; then RUN="$HOME/scalp-releases/current"; fi
 mkdir -p logs "$HOME/Library/LaunchAgents"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 cat > "$PLIST" <<PL
@@ -17,7 +21,10 @@ cat > "$PLIST" <<PL
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$PY</string><string>$DIR/dashboard.py</string></array>
+  <key>ProgramArguments</key><array>
+    <string>/bin/bash</string><string>-c</string><string>cd -P "\$0" &amp;&amp; exec "\$@"</string><string>$RUN</string>
+    <string>$PY</string><string>dashboard.py</string>
+  </array>
   <key>WorkingDirectory</key><string>$DIR</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

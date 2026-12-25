@@ -83,14 +83,16 @@ def test_listen_reads_stream_and_skips_keepalives():
             return io.BytesIO("\n".join(lines).encode())
     cfg = {"commands": {"topic": "desk-cmd-x"}, "alerts": {"ntfy_server": "https://ntfy.sh"}}
     commands.listen(cfg, got.append, stop=stop, opener=Opener(), sleep=lambda s: None)
-    assert got == ["scan"]
+    assert [m["message"] for m in got] == ["scan"]
 
 
 def test_parse_bought_sold():
     assert commands.parse("bought SOXL 38.15") == ("bought", ("SOXL", 38.15))
     assert commands.parse("Bought soxl $38.15 60") == ("bought", ("SOXL", 38.15, 60))
     assert commands.parse("sold SOXL 38.61") == ("sold", ("SOXL", 38.61))
-    for bad in ("bought SOXL", "bought SOXL abc", "sold SOXL 38.6 75", "bought SOXL 38.15 -5", "sold SOXL 0"):
+    assert commands.parse("sold SOXL 38.61 20") == ("sold", ("SOXL", 38.61, 20)) and commands.parse("more soxl 38.2 5") == ("more", ("SOXL", 38.2, 5))
+    assert commands.parse("bought UPS 111.4 50 Catalyst") == ("bought", ("UPS", 111.4, 50, "catalyst"))
+    for bad in ("bought SOXL", "bought SOXL abc", "sold SOXL 38.6 -5", "more SOXL 38.6", "bought SOXL 38.15 75 swingy", "bought SOXL 38.15 -5", "sold SOXL 0"):
         assert commands.parse(bad)[0] is None, bad
 
 
@@ -112,9 +114,9 @@ GO = {"ticker": "SOXL", "lane": "scalp", "verdict": "GO", "time": "2026-12-22T13
 def test_bought_uses_go_ticket_then_sold_records_pnl(tmp_path):
     import positions as pos
     c, pushes = _desk(tmp_path, [GO])
-    c.do_bought("SOXL", 38.15)
+    c.do_bought("SOXL", 38.15, 75)
     p = pos.load(c.positions_path)["position"][0]
-    # stop kept from the ticket, target = fill x 1.012 = 38.6078 -> 38.61, shares from the ticket
+    # stop kept from the ticket, target = fill x 1.012 = 38.6078 -> 38.61, shares as filled
     assert (p["shares"], p["entry"], p["stop"], p["target"], p["lane"]) == (75, 38.15, 37.51, 38.61, "scalp")
     title, body = pushes[-1]
     assert title == "Logged: bought 75 SOXL @ 38.15 (scalp)"
@@ -131,7 +133,7 @@ def test_bought_without_ticket_needs_shares(tmp_path):
     c, pushes = _desk(tmp_path)
     c.do_bought("UPS", 111.4)
     assert pushes[-1][0] == "Not logged: UPS" and pos.load(c.positions_path)["position"] == []
-    c.do_bought("UPS", 111.4, 50)
+    c.do_bought("UPS", 111.4, 50, "pullback")
     p = pos.load(c.positions_path)["position"][0]
     assert (p["shares"], p["lane"], p["stop"]) == (50, "pullback", 0.0) and "no stop/target" in pushes[-1][1]
 

@@ -32,7 +32,7 @@ MUST = all must pass or no ticket. GRADE = each miss costs about 1 point. Every 
 - MUST: above the 20 and 50 daily SMA, with the 20 above the 50.
 - MUST: daily ADX at least 20.
 - GRADE: RSI 50-70.
-- MUST: no share-sale prospectus (SEC form 424B1, 424B4, 424B5 or 424B7) filed in the last 3 trading days, and the filing list was read. The form can't tell shares from bonds, so a bond sale is a NO too.
+- MUST: no share-sale prospectus (SEC form 424B1, 424B4, 424B5 or 424B7) filed today or in the last 3 trading days, and the filing list was read. The form can't tell shares from bonds, so a bond sale is a NO too.
 - GRADE: entry within 1 ATR of support, not after 3 or more higher closes in a row. Support is the nearest of the 20 SMA, the 50 SMA and the swing lows of the last 20 days.
 - GRADE: OBV rising over 10 days.
 - GRADE: neutral-to-positive news.

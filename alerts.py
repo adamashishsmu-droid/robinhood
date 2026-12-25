@@ -95,14 +95,17 @@ def push(cfg, title: str, body: str, priority: str = "high", tags: str = "chart_
 
 
 def missed(path=None, today=None):
-    """Today's pushes that failed and haven't been reported yet, oldest first."""
-    out = []
+    """Today's pushes that failed and haven't been reported yet, oldest first. One that was tried again counts once, and
+    not at all when it arrived in the end."""
+    out = {}
     for a in today_alerts(path, today)[::-1]:
         if a["title"].startswith(MISSED):
-            out = []
+            out = {}
         elif a.get("sent") is False:
-            out.append(a)
-    return out
+            out[a["title"]] = a
+        else:
+            out.pop(a["title"], None)
+    return list(out.values())
 
 
 def today_alerts(path=None, today=None):
@@ -123,9 +126,10 @@ def today_alerts(path=None, today=None):
     return out[::-1]
 
 
-def heartbeat(cfg):
+def heartbeat(cfg, wrong=()):
     """Ping the optional check-in URL (healthchecks.io) so your phone hears about it if the scanner
-    stops checking in. Set [heartbeat] url in local.toml. Runs in the background; never blocks."""
+    stops checking in. Set [heartbeat] url in local.toml. Runs in the background; never blocks. When something is
+    `wrong` (health_problems in scanner.py) it reports a failure, so a scanner that runs but sees nothing sets off the alarm too."""
     url = cfg.get("heartbeat", {}).get("url", "")
     if not url:
         return False
@@ -133,7 +137,7 @@ def heartbeat(cfg):
 
     def ping():
         try:
-            urllib.request.urlopen(url, timeout=10).read()
+            urllib.request.urlopen(url.rstrip("/") + ("/fail" if wrong else ""), timeout=10).read()
         except Exception as e:
             log.warning("heartbeat ping failed: %s", e)
     threading.Thread(target=ping, daemon=True).start()
